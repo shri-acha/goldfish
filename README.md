@@ -1,9 +1,8 @@
 # Goldfish
 
-Goldfish tracks temporary compatibility code in Git repositories, regardless of
-the application language or migration framework. It checks source markers,
-computes supported direct upgrade paths from your release policy, and runs
-your project's own upgrade procedure on representative fixtures.
+Goldfish helps you track code that keeps older versions working. It checks
+comments that mark that code, tells you which older releases you still need to
+support, and runs your upgrade commands on test data.
 
 ## Quick start
 
@@ -16,21 +15,21 @@ goldfish check --target 1.3 --base origin/main
 goldfish verify --target 1.3
 ```
 
-`check` validates the current checkout. Pass the PR's base commit with `--base`
-to catch deleted declarations, changes to published history, and improperly
-recorded retirements. It also runs upgrade verification when the target
-introduces a change requiring eager migration or retires a change. Use `verify`
-on every candidate release to exercise supported paths even when the policy
-didn't change. `status --verify` runs the same upgrade checks and reports their
-effect on the retirement decision; plain `status` reports the policy decision.
+- `status` lists supported upgrade paths and tells you which fallbacks can be
+  considered for removal. Add `--verify` to run the upgrade tests as well.
+- `check` checks the policy and marker comments. It also tests upgrades when the
+  target release removes a fallback or adds one that requires data to be migrated
+  during the upgrade. Use `--base` to compare against a PR's base commit once that
+  commit contains `goldfish.toml`.
+- `verify` runs the upgrade tests even when no fallback was added or removed.
 
-## Declaring a change
+## Tracking a fallback
 
 Example `goldfish.toml` for a project about to ship 1.3:
 
 ```toml
-# Append releases after publishing. Use the same list in the base and head
-# of a retirement PR.
+# Add releases after publishing them. Keep this list unchanged in a PR
+# that removes a fallback.
 releases = ["1.1", "1.2"]
 
 [upgrade]
@@ -59,61 +58,101 @@ reason = "Saved workflows from 1.1 can contain a retired step type."
 migration = "remove-retired-workflow-step"
 ```
 
-Place a `// goldfish:compat workflow-step-format` comment on its own line near
-each temporary compatibility path. The scanner accepts `//`, `#`, and `--`
-comments in Git-tracked files and non-ignored additions. Multiple locations
-can share one ID. The scanner validates explicit markers; reviewers still need
-to identify new compatibility behavior and confirm the reason and last writer.
+Put `// goldfish:compat workflow-step-format` on its own line near each piece
+of code that handles the old format. Goldfish also accepts `#` and `--` comments.
+It scans tracked files and new files Git doesn't ignore. Use the same ID for
+code that handles the same change. Reviewers still need to spot unmarked
+fallbacks and confirm which release last used the old format.
 
 ### Use with coding agents
 
 Copy [`.agents/skills/goldfish-compat/SKILL.md`](.agents/skills/goldfish-compat/SKILL.md)
-into the same path in your application repository. OpenCode discovers it there;
-invoke it explicitly with `@goldfish-compat`. For team-wide guidance, add a line
-to your application's `AGENTS.md` asking agents to load `goldfish-compat` before
-adding or changing temporary compatibility code.
+into the same path in your application repository. In OpenCode, mention
+`@goldfish-compat` to load it. You can also ask agents in `AGENTS.md` to load it
+before adding or changing a fallback.
 
-The window counts entries from the published history in the target's major
-release line. `minor` uses one entry per minor release, so 1.2.1 doesn't count
-as a separate upgrade source; `patch` can list it separately. Set
+### When can a fallback go?
+
+The window counts earlier releases in `releases` with the same major version
+as the target. With `minor`, 1.2.1 doesn't count separately from 1.2. With
+`patch`, you can list it separately. Set
 `allow_skipped_releases = false` to require upgrades through the immediately
-preceding release. For `external-consumer` changes, interpret
-`last_legacy_writer` as the last supported source release that can use the old
-contract; eager data migration doesn't apply.
+preceding release. For `external-consumer` changes, `last_legacy_writer` means
+the last release that can use the old interface. Those changes don't require
+a data migration.
 
 | Target | Supported sources | What happens to the fallback |
 | --- | --- | --- |
-| 1.2 | 1.1 | Introduce the fallback and eagerly migrate old data. |
+| 1.2 | 1.1 | Add the fallback and migrate old data during the upgrade. |
 | 1.3 | 1.2, 1.1 | Retain the fallback; a 1.1 installation can skip 1.2. |
 | 1.4 | 1.3, 1.2 | Remove the fallback and its markers, keep the declaration with `retired = "1.4"`, and verify both paths. |
 
-For the 1.4 check, the published history must already include 1.3. Keep applied
-migrations according to the application's migration policy; Goldfish retirement
-applies to the compatibility code. Consider old backups, imports, and other
-producers separately if they can reintroduce the legacy format.
+For the 1.4 check, list 1.3 in `releases`. Removing the fallback doesn't mean
+removing an already-applied migration. Check whether backups or imports can
+still bring back data in the old format.
 
-## Upgrade verification hooks
+## How upgrade tests run
 
-Goldfish executes configured commands directly, with the repository root as
-their working directory. Only run verification against a trusted checkout and
-configuration. Each source gets its own temporary `GOLDFISH_WORK_DIR`; the
-hooks also receive `GOLDFISH_SOURCE` and `GOLDFISH_TARGET` as full versions
-(for example `1.1.0`). Hooks should keep fixture state within that directory.
+Goldfish runs the commands in `[verification]` from your repository root. Only
+run commands from a checkout you trust. Each starting release gets its own
+temporary directory in `GOLDFISH_WORK_DIR`. Commands also receive
+`GOLDFISH_SOURCE` and `GOLDFISH_TARGET` as full versions (for example `1.1.0`).
+Keep test data in the temporary directory.
 
-1. `prepare` provisions representative state for the source release.
-2. `upgrade` runs the application's normal upgrade procedure against it.
-3. Each applicable assertion checks its postcondition before anything opens or
-   lazily migrates the records. Assertions should be read-only.
-4. `snapshot` prints a deterministic representation of the upgraded state.
-   Goldfish reruns the upgrade and assertions, then compares the two snapshots.
+1. `prepare` creates test data for the starting release.
+2. `upgrade` runs the application's usual upgrade command on that data.
+3. The assertion checks that the expected change happened without triggering
+   a migration itself. It should read the data without changing it.
+4. `snapshot` prints the upgraded state in a consistent format. Goldfish reruns
+   the upgrade and checks that the assertions still pass and the output matches.
 
-The `migration` field records the application's migration ID. The hook and
-assertion supply the evidence that the upgrade did the work. A successful
-verification covers the configured fixtures; it does not attest to production
-installations.
+The `migration` field records the application's migration ID. The commands
+and assertions check what happened to the test data. A passing test says
+nothing about whether your production installations have upgraded.
 
-Goldfish runs a change's assertion through its retirement release. Once a
-later release has been published, you can remove the assertion from the
-configuration and keep the historical declaration.
+Goldfish runs the assertion through the release that removes the fallback.
+Once you publish a later release, you can delete the assertion and keep the
+`[[change]]` entry as a record.
 
-Run the executable lifecycle example with `cargo test --test lifecycle`.
+Run the example with `cargo test --test lifecycle`.
+
+## Open GitHub issues for removal review
+
+Issue opening is optional. Install Goldfish with
+`cargo install --path . --locked --features github-issues`, then add this to
+`goldfish.toml`:
+
+```toml
+[github_issues]
+repository = "owner/repo"
+```
+
+```sh
+goldfish issues                       # preview for the latest published release
+goldfish issues --target 1.4 --publish # open missing issues using gh
+```
+
+The command only accepts releases listed in `releases` in `goldfish.toml`.
+For example, it won't open an issue for 1.4 while 1.4 is still a planned
+release. Once 1.4 is published and listed, Goldfish opens one review issue per
+fallback that has aged out of the release window and hasn't been removed. The
+issue lists marked code and the upgrades to test. An existing issue with the
+same Goldfish ID, even if closed, prevents another from being opened.
+
+To run this automatically, use a GitHub Actions `release: { types: [published] }`
+trigger. After installing Goldfish with the feature enabled, run this step in a
+checkout whose `goldfish.toml` already lists the published version:
+
+```yaml
+- name: Open Goldfish removal review issues
+  env:
+    GH_TOKEN: ${{ github.token }}
+    RELEASE_TAG: ${{ github.event.release.tag_name }}
+  run: goldfish issues --target "$RELEASE_TAG" --publish
+```
+
+This assumes stable version tags like `v1.4.0`. If you update `releases` in a
+separate commit after publishing, run `goldfish issues --publish` in that
+checkout instead. For a same-repository destination, give the job
+`contents: read` and `issues: write`. Use one Actions `concurrency` group for
+issue publishing so two runs cannot both open the same issue.

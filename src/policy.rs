@@ -91,6 +91,12 @@ pub struct Verification {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct GitHubIssues {
+    pub repository: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     pub releases: Vec<Release>,
     pub upgrade: UpgradePolicy,
@@ -98,6 +104,7 @@ pub struct Policy {
     #[serde(default, rename = "change")]
     pub changes: Vec<Change>,
     pub verification: Option<Verification>,
+    pub github_issues: Option<GitHubIssues>,
 }
 
 pub fn valid_id(id: &str) -> bool {

@@ -1,3 +1,5 @@
+#[cfg(feature = "github-issues")]
+mod github_issues;
 mod repository;
 mod verify;
 
@@ -59,6 +61,16 @@ enum Action {
         #[arg(long)]
         verify: bool,
     },
+    /// Preview or open GitHub issues for fallbacks due for removal review
+    #[cfg(feature = "github-issues")]
+    Issues {
+        /// Published release to check (defaults to the latest entry in releases)
+        #[arg(long)]
+        target: Option<Release>,
+        /// Use gh to open issues that do not already exist
+        #[arg(long)]
+        publish: bool,
+    },
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -80,6 +92,19 @@ fn run(cli: Cli) -> Result<()> {
         Action::Check { target, .. }
         | Action::Verify { target }
         | Action::Status { target, .. } => target,
+        #[cfg(feature = "github-issues")]
+        Action::Issues { target, .. } => {
+            let latest = policy
+                .releases
+                .last()
+                .context("no published releases in goldfish.toml")?;
+            let target = target.as_ref().unwrap_or(latest);
+            ensure!(
+                policy.releases.contains(target),
+                "{target} is not listed as a published release in goldfish.toml"
+            );
+            target
+        }
         Action::Init => unreachable!(),
     };
     policy.validate_target(target)?;
@@ -108,6 +133,8 @@ fn run(cli: Cli) -> Result<()> {
             verify::run(&root, &policy, target)?;
         }
         Action::Status { verify, .. } => status(&root, &policy, target, *verify)?,
+        #[cfg(feature = "github-issues")]
+        Action::Issues { publish, .. } => github_issues::run(&root, &policy, target, *publish)?,
         Action::Init => unreachable!(),
     }
     Ok(())

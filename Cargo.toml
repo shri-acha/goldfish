@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "Check compatibility obligations against a release upgrade policy"
 
+[features]
+github-issues = []
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

@@ -188,3 +188,82 @@ fn init_does_not_overwrite_existing_policy() {
     expect_success(goldfish(root, &["check", "--target", "v1.1"]));
     expect_failure(goldfish(root, &["init"]), "goldfish.toml");
 }
+
+#[cfg(feature = "github-issues")]
+#[test]
+fn previews_and_publishes_one_issue_for_an_eligible_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let policy = format!("{BASE}\n[github_issues]\nrepository = \"example/project\"\n{CHANGE}");
+    fs::write(
+        root.join("goldfish.toml"),
+        format!("releases = [\"1.1\", \"1.2\", \"1.3\"]\n{policy}"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("fallback.py"),
+        "# goldfish:compat workflow-step\n",
+    )
+    .unwrap();
+
+    let gh = bin.path().join("gh");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+set -eu
+if [ "$4" = '--paginate' ]; then
+    [ "$5" = 'repos/example/project/issues?state=all&per_page=100' ]
+    if [ -f issue-key ]; then cat issue-key; fi
+else
+    [ "$4" = '--method' ] && [ "$5" = 'POST' ] && [ "$6" = 'repos/example/project/issues' ]
+    test ! -f issue-key
+    printf '%s\n' '<!-- goldfish:retirement:workflow-step -->' > issue-key
+    printf '%s\n' 'https://github.com/example/project/issues/42'
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let issue_command = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_goldfish"))
+            .env("PATH", &path)
+            .arg("--root")
+            .arg(root)
+            .arg("issues")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let early = expect_success(issue_command(&["--target", "1.3", "--publish"]));
+    assert!(early.contains("No fallbacks"));
+    expect_failure(
+        issue_command(&["--target", "1.4", "--publish"]),
+        "not listed as a published release",
+    );
+    assert!(!root.join("issue-key").exists());
+
+    fs::write(
+        root.join("goldfish.toml"),
+        format!("releases = [\"1.1\", \"1.2\", \"1.3\", \"1.4\"]\n{policy}"),
+    )
+    .unwrap();
+    let preview = expect_success(issue_command(&[]));
+    assert!(
+        preview.contains("Would propose in example/project") && preview.contains("fallback.py:1")
+    );
+    assert!(!root.join("issue-key").exists());
+
+    let publish = ["--target", "1.4", "--publish"];
+    assert!(expect_success(issue_command(&publish)).contains("/issues/42"));
+    assert!(expect_success(issue_command(&publish)).contains("issue already exists"));
+}
