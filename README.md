@@ -64,14 +64,6 @@ comments in Git-tracked files and non-ignored additions. Multiple locations
 can share one ID. The scanner validates explicit markers; reviewers still need
 to identify new compatibility behavior and confirm the reason and last writer.
 
-### Use with coding agents
-
-Copy [`.agents/skills/goldfish-compat/SKILL.md`](.agents/skills/goldfish-compat/SKILL.md)
-into the same path in your application repository. OpenCode discovers it there;
-invoke it explicitly with `@goldfish-compat`. For team-wide guidance, add a line
-to your application's `AGENTS.md` asking agents to load `goldfish-compat` before
-adding or changing temporary compatibility code.
-
 The window counts entries from the published history in the target's major
 release line. `minor` uses one entry per minor release, so 1.2.1 doesn't count
 as a separate upgrade source; `patch` can list it separately. Set
