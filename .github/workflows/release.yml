@@ -1,0 +1,76 @@
+name: Check and release Goldfish
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - run: cargo +stable test --locked
+      - run: cargo +stable test --locked --all-features
+      - run: cargo +stable build --locked --release --features github-issues
+      - name: Check Goldfish's own compatibility policy
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          target=$(target/release/goldfish --version | cut -d ' ' -f 2)
+          args=(check --target "$target")
+          if [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA:goldfish.toml" 2>/dev/null; then
+            args+=(--base "$BASE_SHA")
+          fi
+          target/release/goldfish "${args[@]}"
+      - name: Package Linux x86-64 binary
+        if: github.ref_type == 'tag'
+        run: |
+          target=$(target/release/goldfish --version | cut -d ' ' -f 2)
+          test "$GITHUB_REF_NAME" = "v$target"
+          target/release/goldfish issues --target "$target"
+          archive="goldfish-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz"
+          tar -C target/release -czf "$archive" goldfish
+          sha256sum "$archive" > "$archive.sha256"
+      - uses: actions/upload-artifact@v6
+        if: github.ref_type == 'tag'
+        with:
+          name: release-assets
+          path: |
+            goldfish-*.tar.gz
+            goldfish-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      issues: write
+    concurrency:
+      group: goldfish-release-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-assets
+      - name: Publish release and open removal review issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="goldfish-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz"
+          sha256sum -c "$archive.sha256"
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" "$archive" "$archive.sha256" --verify-tag --generate-notes
+          fi
+          bin_dir=$(mktemp -d)
+          tar -xzf "$archive" -C "$bin_dir"
+          "$bin_dir/goldfish" issues --target "$GITHUB_REF_NAME" --publish

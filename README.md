@@ -6,8 +6,10 @@ support, and runs your upgrade commands on test data.
 
 ## Quick start
 
-Install with `cargo install --path . --locked`, then run `goldfish init` in the
-root of a Git repository. Use `--root <path>` to run it from another directory.
+Download the Linux x86-64 binary from [GitHub Releases](https://github.com/shri-acha/goldfish/releases),
+or build from this checkout with `cargo install --path . --locked`. Extract the
+archive and put `goldfish` on your `PATH`. Then run `goldfish init` in the root
+of a Git repository. Use `--root <path>` to run it from another directory.
 
 ```sh
 goldfish status --target 1.3
@@ -111,7 +113,7 @@ Run the example with `cargo test --test lifecycle`.
 
 ## Open GitHub issues for removal review
 
-Issue opening is optional. Install Goldfish with
+The release binary includes issue opening. If building from source, use
 `cargo install --path . --locked --features github-issues`, then add this to
 `goldfish.toml`:
 
