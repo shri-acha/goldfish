@@ -1,0 +1,171 @@
+#![cfg(unix)]
+
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+const BASE: &str = r#"
+[upgrade]
+window = 2
+release_unit = "minor"
+allow_skipped_releases = true
+
+[compat]
+require_marker = true
+require_eager_migration = true
+"#;
+
+const CHANGE: &str = r#"
+[verification]
+prepare = ["sh", "workflows.sh", "prepare"]
+upgrade = ["sh", "workflows.sh", "upgrade"]
+snapshot = ["sh", "workflows.sh", "snapshot"]
+
+[verification.assertions]
+workflow-step = ["sh", "workflows.sh", "assert"]
+
+[[change]]
+id = "workflow-step"
+kind = "persisted-data"
+introduced = "1.2"
+last_legacy_writer = "1.1"
+reason = "Saved workflows in 1.1 can contain the retired step."
+migration = "strip-check-cameras"
+"#;
+
+fn write_policy(root: &Path, releases: &str, change: &str, retirement: &str) {
+    fs::write(
+        root.join("goldfish.toml"),
+        format!("releases = {releases}\n{BASE}{change}{retirement}"),
+    )
+    .unwrap();
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    expect_success(output);
+}
+
+fn commit(root: &Path) {
+    git(root, &["add", "-A"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Goldfish Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture release",
+        ],
+    );
+}
+
+fn goldfish(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_goldfish"))
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn expect_success(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn expect_failure(output: Output, message: &str) {
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains(message),
+        "expected {message:?}, got {stderr:?}"
+    );
+}
+
+#[test]
+fn verifies_introduction_skipped_upgrades_and_retirement() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write_policy(root, r#"["1.1"]"#, "", "");
+    commit(root);
+
+    fs::write(
+        root.join("workflows.sh"),
+        include_str!("fixtures/workflows.sh"),
+    )
+    .unwrap();
+    let fallback = root.join("fallback.rs");
+    fs::write(&fallback, "// goldfish:compat workflow-step\nfn skip(step: &str) -> bool { step == \"check-cameras\" }\n").unwrap();
+    write_policy(root, r#"["1.1"]"#, CHANGE, "");
+    let check_introduction = ["check", "--target", "1.2", "--base", "HEAD"];
+    fs::write(root.join("lazy-migration"), "").unwrap();
+    expect_failure(
+        goldfish(root, &check_introduction),
+        "retired step remains in stored data",
+    );
+    fs::remove_file(root.join("lazy-migration")).unwrap();
+    fs::write(root.join("non-idempotent-migration"), "").unwrap();
+    expect_failure(
+        goldfish(root, &check_introduction),
+        "snapshot changed after retrying upgrade",
+    );
+    fs::remove_file(root.join("non-idempotent-migration")).unwrap();
+    assert!(expect_success(goldfish(root, &check_introduction)).contains("1.1.0 -> 1.2.0"));
+
+    write_policy(root, r#"["1.1", "1.2"]"#, CHANGE, "");
+    commit(root);
+    let output = expect_success(goldfish(root, &["verify", "--target", "1.3"]));
+    assert!(output.contains("1.1.0 -> 1.3.0") && output.contains("1.2.0 -> 1.3.0"));
+
+    fs::remove_file(fallback).unwrap();
+    let check_pr = ["check", "--target", "1.3", "--base", "HEAD"];
+    expect_failure(goldfish(root, &check_pr), "missing marker");
+    write_policy(root, r#"["1.1", "1.2"]"#, CHANGE, "retired = \"1.3\"\n");
+    expect_failure(
+        goldfish(root, &check_pr),
+        "a supported source still needs the compatibility code",
+    );
+    write_policy(root, r#"["1.1", "1.2"]"#, "", "");
+    expect_failure(goldfish(root, &check_pr), "declaration removed");
+
+    let releases = r#"["1.1", "1.2", "1.3"]"#;
+    write_policy(root, releases, CHANGE, "");
+    fs::write(root.join("fallback.rs"), "// goldfish:compat workflow-step\nfn skip(step: &str) -> bool { step == \"check-cameras\" }\n").unwrap();
+    commit(root);
+    write_policy(root, releases, CHANGE, "retired = \"1.4\"\n");
+    let check_retirement = ["check", "--target", "1.4", "--base", "HEAD"];
+    expect_failure(
+        goldfish(root, &check_retirement),
+        "retired marker still present",
+    );
+    fs::remove_file(root.join("fallback.rs")).unwrap();
+    let output = expect_success(goldfish(root, &check_retirement));
+    assert!(output.contains("1.2.0 -> 1.4.0") && output.contains("1.3.0 -> 1.4.0"));
+    assert!(!output.contains("1.1.0 ->"));
+}
+
+#[test]
+fn init_does_not_overwrite_existing_policy() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    expect_success(goldfish(root, &["init"]));
+    expect_success(goldfish(root, &["check", "--target", "v1.1"]));
+    expect_failure(goldfish(root, &["init"]), "goldfish.toml");
+}
