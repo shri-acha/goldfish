@@ -108,11 +108,13 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
         }
     }
     for current in &policy.changes {
-        ensure!(
-            current.retired.is_none() || previous.changes.iter().any(|old| old.id == current.id),
-            "{}: cannot add a declaration already retired",
-            current.id
-        );
+        if !previous.changes.iter().any(|old| old.id == current.id) {
+            ensure!(
+                current.retired.is_none() && &current.introduced == target,
+                "{}: a new declaration must be active and introduced in the target release",
+                current.id
+            );
+        }
     }
     Ok(())
 }

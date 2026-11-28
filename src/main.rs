@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use goldfish::policy::Release;
+use goldfish::policy::{ChangeKind, Release};
 
 const STARTER: &str = r#"# Published releases, in order. Add a version here once it is published.
 releases = []
@@ -38,7 +38,7 @@ struct Cli {
 enum Action {
     /// Create a starter goldfish.toml
     Init,
-    /// Check policy and source markers; verify new retirements when a base is supplied
+    /// Check source markers and verify introductions and retirements due in this release
     Check {
         #[arg(long)]
         target: Release,
@@ -93,11 +93,12 @@ fn run(cli: Cli) -> Result<()> {
                 repository::compare_base(&root, base, &policy, target)?;
             }
             repository::check(&policy, &repository::scan(&root)?, target)?;
-            if policy
-                .changes
-                .iter()
-                .any(|change| change.retired.as_ref() == Some(target))
-            {
+            if policy.changes.iter().any(|change| {
+                change.retired.as_ref() == Some(target)
+                    || (&change.introduced == target
+                        && policy.compat.require_eager_migration
+                        && change.kind == ChangeKind::PersistedData)
+            }) {
                 verify::run(&root, &policy, target)?;
             }
             println!("Compatibility policy passed for {target}");
