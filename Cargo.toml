@@ -1,0 +1,13 @@
+[package]
+name = "goldfish"
+version = "0.1.0"
+edition = "2024"
+description = "Check compatibility obligations against a release upgrade policy"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+toml = "1"

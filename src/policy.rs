@@ -1,0 +1,245 @@
+use std::{collections::BTreeMap, fmt, str::FromStr};
+
+use anyhow::{Context, Result, ensure};
+use semver::Version;
+use serde::{Deserialize, Deserializer};
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Release(Version);
+
+impl FromStr for Release {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let value = value.strip_prefix('v').unwrap_or(value);
+        let version = if value.split('.').count() == 2 {
+            Version::parse(&format!("{value}.0"))?
+        } else {
+            Version::parse(value)?
+        };
+        ensure!(
+            version.pre.is_empty() && version.build.is_empty(),
+            "expected a stable release"
+        );
+        Ok(Self(version))
+    }
+}
+
+impl fmt::Display for Release {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<'de> Deserialize<'de> for Release {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReleaseUnit {
+    Minor,
+    Patch,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UpgradePolicy {
+    pub window: usize,
+    pub release_unit: ReleaseUnit,
+    pub allow_skipped_releases: bool,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CompatPolicy {
+    pub require_marker: bool,
+    pub require_eager_migration: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChangeKind {
+    PersistedData,
+    ExternalConsumer,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    pub id: String,
+    pub kind: ChangeKind,
+    pub introduced: Release,
+    pub last_legacy_writer: Release,
+    pub reason: String,
+    pub migration: Option<String>,
+    pub retired: Option<Release>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Verification {
+    pub prepare: Vec<String>,
+    pub upgrade: Vec<String>,
+    pub snapshot: Vec<String>,
+    #[serde(default)]
+    pub assertions: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    pub releases: Vec<Release>,
+    pub upgrade: UpgradePolicy,
+    pub compat: CompatPolicy,
+    #[serde(default, rename = "change")]
+    pub changes: Vec<Change>,
+    pub verification: Option<Verification>,
+}
+
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+impl Policy {
+    pub fn parse(text: &str) -> Result<Self> {
+        let policy: Self = toml::from_str(text).context("invalid Goldfish policy")?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    fn validate_unit(&self, release: &Release) -> Result<()> {
+        ensure!(
+            self.upgrade.release_unit != ReleaseUnit::Minor || release.0.patch == 0,
+            "{release} is not a minor release; use the release-line version"
+        );
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(self.upgrade.window > 0, "upgrade.window must be positive");
+        ensure!(
+            self.releases.windows(2).all(|pair| pair[0] < pair[1]),
+            "releases must be strictly increasing"
+        );
+        for release in &self.releases {
+            self.validate_unit(release)?;
+        }
+        let mut ids = BTreeMap::new();
+        for change in &self.changes {
+            let id = &change.id;
+            ensure!(valid_id(id), "invalid change ID: {id:?}");
+            ensure!(
+                ids.insert(id, change).is_none(),
+                "duplicate change ID: {id}"
+            );
+            ensure!(!change.reason.trim().is_empty(), "{id}: missing reason");
+            self.validate_target(&change.introduced)?;
+            ensure!(
+                self.releases.contains(&change.last_legacy_writer),
+                "{id}: last_legacy_writer must be a published release"
+            );
+            ensure!(
+                change.last_legacy_writer < change.introduced,
+                "{id}: last_legacy_writer must precede introduced"
+            );
+            if let Some(retired) = &change.retired {
+                self.validate_target(retired)?;
+                ensure!(
+                    retired > &change.introduced,
+                    "{id}: retired must follow introduced"
+                );
+                ensure!(
+                    self.requiring_sources(change, retired).next().is_none(),
+                    "{id}: cannot retire in {retired}; a supported source still needs the compatibility code"
+                );
+            }
+            if self.compat.require_eager_migration && change.kind == ChangeKind::PersistedData {
+                ensure!(
+                    change
+                        .migration
+                        .as_ref()
+                        .is_some_and(|value| !value.trim().is_empty()),
+                    "{id}: an eager migration ID is required"
+                );
+                ensure!(
+                    self.verification
+                        .as_ref()
+                        .is_some_and(|v| v.assertions.contains_key(id)),
+                    "{id}: a verification assertion is required"
+                );
+            }
+        }
+        if let Some(v) = &self.verification {
+            for (name, command) in [
+                ("prepare", &v.prepare),
+                ("upgrade", &v.upgrade),
+                ("snapshot", &v.snapshot),
+            ]
+            .into_iter()
+            .chain(
+                v.assertions
+                    .iter()
+                    .map(|(id, command)| (id.as_str(), command)),
+            ) {
+                ensure!(
+                    command
+                        .first()
+                        .is_some_and(|program| !program.trim().is_empty()),
+                    "{name}: verification command is empty"
+                );
+            }
+            for id in v.assertions.keys() {
+                ensure!(
+                    ids.contains_key(id),
+                    "verification assertion for unknown change: {id}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_target(&self, target: &Release) -> Result<()> {
+        self.validate_unit(target)?;
+        ensure!(
+            self.releases.contains(target) || self.releases.last().is_none_or(|last| target > last),
+            "{target} must be a published release or newer than the release history"
+        );
+        Ok(())
+    }
+
+    pub fn sources<'a>(&'a self, target: &'a Release) -> impl Iterator<Item = &'a Release> {
+        let count = if self.upgrade.allow_skipped_releases {
+            self.upgrade.window
+        } else {
+            1
+        };
+        self.releases
+            .iter()
+            .rev()
+            .filter(move |release| release.0.major == target.0.major && *release < target)
+            .take(count)
+    }
+
+    pub fn requiring_sources<'a>(
+        &'a self,
+        change: &'a Change,
+        target: &'a Release,
+    ) -> impl Iterator<Item = &'a Release> {
+        self.sources(target)
+            .filter(move |source| *source <= &change.last_legacy_writer)
+    }
+
+    pub fn active_changes<'a>(&'a self, target: &'a Release) -> impl Iterator<Item = &'a Change> {
+        self.changes
+            .iter()
+            .filter(move |change| &change.introduced <= target)
+    }
+}
