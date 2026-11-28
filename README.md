@@ -1,8 +1,9 @@
 # Goldfish
 
-Goldfish tracks temporary compatibility code against a project's upgrade policy.
-It checks source markers, computes supported direct upgrade paths, and runs the
-project's own upgrade procedure on representative fixtures.
+Goldfish tracks temporary compatibility code in Git repositories, regardless of
+the application language or migration framework. It checks source markers,
+computes supported direct upgrade paths from your release policy, and runs
+your project's own upgrade procedure on representative fixtures.
 
 ## Quick start
 
@@ -54,8 +55,8 @@ id = "workflow-step-format"
 kind = "persisted-data"
 introduced = "1.2"
 last_legacy_writer = "1.1"
-reason = "Saved workflows from 1.1 can contain the retired Check Cameras step."
-migration = "strip-check-cameras"
+reason = "Saved workflows from 1.1 can contain a retired step type."
+migration = "remove-retired-workflow-step"
 ```
 
 Place a `// goldfish:compat workflow-step-format` comment on its own line near

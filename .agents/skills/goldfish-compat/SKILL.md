@@ -15,6 +15,6 @@ description: Use when adding or changing a temporary fallback, adapter, or migra
 
 Use a standalone comment immediately above each temporary branch or helper carrying the obligation. Use the same ID across related paths; do not mark ordinary current behavior or the historical migration itself. Keep trailing explanations in the declaration or in a separate comment.
 
-For example, put `# goldfish:compat retired-check-cameras` immediately above the Python branch that skips a retired camera step. Rust/Dart-style comments use `// goldfish:compat retired-check-cameras`; SQL-style comments use `-- goldfish:compat retired-check-cameras`. If the source language has no supported comment form, flag that limitation instead of inserting invalid syntax.
+For example, put `# goldfish:compat workflow-step-format` immediately above the Python branch that handles a retired workflow step. Languages with `//` comments use `// goldfish:compat workflow-step-format`; SQL-style comments use `-- goldfish:compat workflow-step-format`. If the source language has no supported comment form, flag that limitation instead of inserting invalid syntax.
 
 Leave `retired` unset when adding the fallback. When the release window eventually allows removal, verify the supported upgrades with the fallback removed before treating the retirement as complete.
