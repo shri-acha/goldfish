@@ -64,13 +64,6 @@ It scans tracked files and new files Git doesn't ignore. Use the same ID for
 code that handles the same change. Reviewers still need to spot unmarked
 fallbacks and confirm which release last used the old format.
 
-### Use with coding agents
-
-Copy [`.agents/skills/goldfish-compat/SKILL.md`](.agents/skills/goldfish-compat/SKILL.md)
-into the same path in your application repository. In OpenCode, mention
-`@goldfish-compat` to load it. You can also ask agents in `AGENTS.md` to load it
-before adding or changing a fallback.
-
 ### When can a fallback go?
 
 The window counts earlier releases in `releases` with the same major version
