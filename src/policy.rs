@@ -169,10 +169,17 @@ impl Policy {
                         .is_some_and(|value| !value.trim().is_empty()),
                     "{id}: an eager migration ID is required"
                 );
+                let previously_retired = change
+                    .retired
+                    .as_ref()
+                    .zip(self.releases.last())
+                    .is_some_and(|(retired, latest)| retired < latest);
                 ensure!(
-                    self.verification
-                        .as_ref()
-                        .is_some_and(|v| v.assertions.contains_key(id)),
+                    previously_retired
+                        || self
+                            .verification
+                            .as_ref()
+                            .is_some_and(|v| v.assertions.contains_key(id)),
                     "{id}: a verification assertion is required"
                 );
             }

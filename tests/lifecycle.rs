@@ -155,9 +155,28 @@ fn verifies_introduction_skipped_upgrades_and_retirement() {
         "retired marker still present",
     );
     fs::remove_file(root.join("fallback.rs")).unwrap();
+    fs::write(root.join("broken-source-fixture"), "").unwrap();
+    expect_failure(goldfish(root, &check_retirement), "1.2.0 -> 1.4.0, prepare");
+    fs::remove_file(root.join("broken-source-fixture")).unwrap();
     let output = expect_success(goldfish(root, &check_retirement));
     assert!(output.contains("1.2.0 -> 1.4.0") && output.contains("1.3.0 -> 1.4.0"));
     assert!(!output.contains("1.1.0 ->"));
+}
+
+#[test]
+fn retains_historical_declaration_after_removing_its_assertion() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let declaration = CHANGE.split_once("[[change]]").unwrap().1;
+    write_policy(
+        root,
+        r#"["1.1", "1.2", "1.3", "1.4", "1.5"]"#,
+        &format!("\n[[change]]{declaration}"),
+        "retired = \"1.4\"\n",
+    );
+    let output = expect_success(goldfish(root, &["status", "--target", "1.6"]));
+    assert!(output.contains("workflow-step: retired in 1.4.0"));
 }
 
 #[test]

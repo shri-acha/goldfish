@@ -48,7 +48,12 @@ pub fn run(root: &Path, policy: &Policy, target: &Release) -> Result<()> {
             Ok(output)
         };
         let assertions = || -> Result<()> {
-            for change in policy.active_changes(target) {
+            for change in policy.active_changes(target).filter(|change| {
+                change
+                    .retired
+                    .as_ref()
+                    .is_none_or(|retired| retired >= target)
+            }) {
                 if let Some(argv) = verification.assertions.get(&change.id) {
                     execute(&format!("assert {}", change.id), argv)?;
                 }
