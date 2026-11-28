@@ -1,0 +1,167 @@
+mod repository;
+mod verify;
+
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use goldfish::policy::Release;
+
+const STARTER: &str = r#"# Published releases, in order. Add a version here once it is published.
+releases = []
+
+[upgrade]
+window = 2
+release_unit = "minor"
+allow_skipped_releases = true
+
+[compat]
+require_marker = true
+require_eager_migration = true
+"#;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// Git repository root containing goldfish.toml
+    #[arg(long, global = true, default_value = ".")]
+    root: PathBuf,
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Create a starter goldfish.toml
+    Init,
+    /// Check policy and source markers; verify new retirements when a base is supplied
+    Check {
+        #[arg(long)]
+        target: Release,
+        /// Commit whose policy is the baseline for PR checks
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Run trusted project upgrade commands against supported source releases
+    Verify {
+        #[arg(long)]
+        target: Release,
+    },
+    /// Report which changes are still required or can be reviewed for retirement
+    Status {
+        #[arg(long)]
+        target: Release,
+        /// Run trusted project upgrade commands with the current checkout
+        #[arg(long)]
+        verify: bool,
+    },
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let root = cli.root.canonicalize().context("resolve repository root")?;
+    if matches!(cli.command, Action::Init) {
+        let path = root.join(repository::CONFIG);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("create {}", path.display()))?;
+        file.write_all(STARTER.as_bytes())?;
+        println!("Created {}", path.display());
+        return Ok(());
+    }
+
+    let policy = repository::load(&root)?;
+    let target = match &cli.command {
+        Action::Check { target, .. }
+        | Action::Verify { target }
+        | Action::Status { target, .. } => target,
+        Action::Init => unreachable!(),
+    };
+    policy.validate_target(target)?;
+    ensure!(
+        policy.releases.last().is_none_or(|last| target >= last),
+        "{target} predates the latest published release; use the checkout for that release"
+    );
+    match &cli.command {
+        Action::Check { base, .. } => {
+            if let Some(base) = base {
+                repository::compare_base(&root, base, &policy, target)?;
+            }
+            repository::check(&policy, &repository::scan(&root)?, target)?;
+            if policy
+                .changes
+                .iter()
+                .any(|change| change.retired.as_ref() == Some(target))
+            {
+                verify::run(&root, &policy, target)?;
+            }
+            println!("Compatibility policy passed for {target}");
+        }
+        Action::Verify { .. } => {
+            repository::check(&policy, &repository::scan(&root)?, target)?;
+            verify::run(&root, &policy, target)?;
+        }
+        Action::Status { verify, .. } => status(&root, &policy, target, *verify)?,
+        Action::Init => unreachable!(),
+    }
+    Ok(())
+}
+
+fn status(
+    root: &Path,
+    policy: &goldfish::policy::Policy,
+    target: &Release,
+    verify: bool,
+) -> Result<()> {
+    let sources = policy
+        .sources(target)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    println!(
+        "Target {target}; supported direct sources: {}",
+        if sources.is_empty() {
+            "none".into()
+        } else {
+            sources.join(", ")
+        }
+    );
+    if verify {
+        repository::check(policy, &repository::scan(root)?, target)?;
+        verify::run(root, policy, target)?;
+    }
+    for change in policy.active_changes(target) {
+        let id = &change.id;
+        let requiring = policy
+            .requiring_sources(change, target)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        match &change.retired {
+            Some(retired) if retired < target => println!("{id}: retired in {retired}"),
+            Some(retired) if retired == target && verify => {
+                println!("{id}: retirement verified on supported fixtures")
+            }
+            Some(retired) if retired == target => {
+                println!("{id}: retirement declared; missing verification in this run")
+            }
+            _ if !requiring.is_empty() => println!("{id}: required for {}", requiring.join(", ")),
+            _ => println!(
+                "{id}: eligible by release window; verify a checkout with the fallback removed"
+            ),
+        }
+        println!("  {}", change.reason);
+    }
+    Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    if let Err(error) = run(Cli::parse()) {
+        eprintln!("goldfish: {error:#}");
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}
