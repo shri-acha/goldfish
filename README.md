@@ -129,8 +129,9 @@ The command only accepts releases listed in `releases` in `goldfish.toml`.
 For example, it won't open an issue for 1.4 while 1.4 is still a planned
 release. Once 1.4 is published and listed, Goldfish opens one review issue per
 fallback that has aged out of the release window and hasn't been removed. The
-issue lists marked code and the upgrades to test. An existing issue with the
-same Goldfish ID, even if closed, prevents another from being opened.
+issue shows short code blocks around the markers and lists the upgrades to
+test. An existing issue with the same Goldfish ID, even if closed, prevents
+another from being opened.
 
 To run this automatically, use a GitHub Actions `release: { types: [published] }`
 trigger. After installing Goldfish with the feature enabled, run this step in a

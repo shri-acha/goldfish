@@ -206,7 +206,7 @@ fn previews_and_publishes_one_issue_for_an_eligible_fallback() {
     .unwrap();
     fs::write(
         root.join("fallback.py"),
-        "# goldfish:compat workflow-step\n",
+        "# goldfish:compat workflow-step\nprint('legacy')\n",
     )
     .unwrap();
 
@@ -258,9 +258,9 @@ fi
     )
     .unwrap();
     let preview = expect_success(issue_command(&[]));
-    assert!(
-        preview.contains("Would propose in example/project") && preview.contains("fallback.py:1")
-    );
+    assert!(preview.contains("Would propose in example/project"));
+    assert!(preview.contains("```\n# goldfish:compat workflow-step\nprint('legacy')\n```"));
+    assert!(!preview.contains("fallback.py:1"));
     assert!(!root.join("issue-key").exists());
 
     let publish = ["--target", "1.4", "--publish"];

@@ -10,7 +10,13 @@ use goldfish::policy::{Policy, Release, valid_id};
 
 pub const CONFIG: &str = "goldfish.toml";
 
-pub type Markers = BTreeMap<String, Vec<String>>;
+pub type Markers = BTreeMap<String, Vec<Marker>>;
+
+pub struct Marker {
+    location: String,
+    #[cfg(feature = "github-issues")]
+    pub excerpt: String,
+}
 
 fn git_path(bytes: &[u8]) -> Result<PathBuf> {
     #[cfg(unix)]
@@ -176,8 +182,9 @@ pub fn scan(root: &Path) -> Result<Markers> {
         if text.contains('\0') {
             continue;
         }
-        for (index, line) in text.lines().enumerate() {
-            let line = line.trim_start();
+        let mut lines = text.lines().enumerate();
+        while let Some((index, source_line)) = lines.next() {
+            let line = source_line.trim_start();
             let Some(comment) = line
                 .strip_prefix("//")
                 .or_else(|| line.strip_prefix('#'))
@@ -194,7 +201,14 @@ pub fn scan(root: &Path) -> Result<Markers> {
                 marker.starts_with(char::is_whitespace) && valid_id(id),
                 "{location}: expected goldfish:compat <change-id>"
             );
-            markers.entry(id.to_owned()).or_default().push(location);
+            markers.entry(id.to_owned()).or_default().push(Marker {
+                location,
+                #[cfg(feature = "github-issues")]
+                excerpt: std::iter::once(source_line)
+                    .chain(lines.clone().take(5).map(|(_, line)| line))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            });
         }
     }
     Ok(markers)
@@ -205,7 +219,11 @@ pub fn check(policy: &Policy, markers: &Markers, target: &Release) -> Result<()>
         ensure!(
             policy.active_changes(target).any(|change| &change.id == id),
             "{}: marker {id} has no declaration active at {target}",
-            locations.join(", ")
+            locations
+                .iter()
+                .map(|marker| marker.location.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     for change in policy.active_changes(target) {
@@ -222,7 +240,7 @@ pub fn check(policy: &Policy, markers: &Markers, target: &Release) -> Result<()>
                 locations
                     .into_iter()
                     .flatten()
-                    .cloned()
+                    .map(|marker| marker.location.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
             );
