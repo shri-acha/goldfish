@@ -27,10 +27,6 @@ pub fn run(root: &Path, policy: &Policy, target: &Release, publish: bool) -> Res
 
     let markers = repository::scan(root)?;
     repository::check(policy, &markers, target)?;
-    let sources = policy
-        .sources(target)
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
     let candidates: Vec<_> = policy
         .active_changes(target)
         .filter(|change| {
@@ -41,6 +37,15 @@ pub fn run(root: &Path, policy: &Policy, target: &Release, publish: bool) -> Res
         println!("No fallbacks are due for removal review at {target}.");
         return Ok(());
     }
+    let sources = policy
+        .verification_sources(target)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let sources = if sources.is_empty() {
+        "none".to_owned()
+    } else {
+        sources.join(", ")
+    };
 
     let existing = if publish {
         // Read all pages and states, so a closed issue doesn't get reopened as a duplicate.
@@ -78,14 +83,11 @@ pub fn run(root: &Path, policy: &Policy, target: &Release, publish: bool) -> Res
                     .join("\n\n")
             },
         );
-        let sources = if sources.is_empty() {
-            "none".to_owned()
-        } else {
-            sources.join(", ")
-        };
         let body = format!(
-            "{key}\n\nTarget release: {target}\n\nSupported direct upgrade sources: {sources}\n\nLast legacy writer: {}\n\nReason: {}\n\nMarked code excerpts:\n\n{excerpts}\n\nThe release window allows a removal review. Verify the supported upgrades with the fallback removed before deleting it.\n",
-            change.last_legacy_writer, change.reason
+            "{key}\n\nTarget release: {target}\n\nCompatibility window: {}\n\nUpgrade sources to verify: {sources}\n\nLast legacy writer: {}\n\nReason: {}\n\nMarked code excerpts:\n\n{excerpts}\n\nThe release window allows a removal review. Verify the supported upgrades with the fallback removed before deleting it.\n",
+            policy.window_for(change),
+            change.last_legacy_writer,
+            change.reason
         );
         if publish {
             let url = gh(

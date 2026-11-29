@@ -75,6 +75,7 @@ pub struct Change {
     pub introduced: Release,
     pub last_legacy_writer: Release,
     pub reason: String,
+    pub window: Option<usize>,
     pub migration: Option<String>,
     pub retired: Option<Release>,
 }
@@ -148,6 +149,7 @@ impl Policy {
                 "duplicate change ID: {id}"
             );
             ensure!(!change.reason.trim().is_empty(), "{id}: missing reason");
+            ensure!(change.window != Some(0), "{id}: window must be positive");
             self.validate_target(&change.introduced)?;
             ensure!(
                 self.releases.contains(&change.last_legacy_writer),
@@ -229,9 +231,17 @@ impl Policy {
         Ok(())
     }
 
-    pub fn sources<'a>(&'a self, target: &'a Release) -> impl Iterator<Item = &'a Release> {
+    pub fn window_for(&self, change: &Change) -> usize {
+        change.window.unwrap_or(self.upgrade.window)
+    }
+
+    fn sources_in_window<'a>(
+        &'a self,
+        target: &'a Release,
+        window: usize,
+    ) -> impl Iterator<Item = &'a Release> {
         let count = if self.upgrade.allow_skipped_releases {
-            self.upgrade.window
+            window
         } else {
             1
         };
@@ -242,12 +252,35 @@ impl Policy {
             .take(count)
     }
 
+    pub fn sources<'a>(&'a self, target: &'a Release) -> impl Iterator<Item = &'a Release> {
+        self.sources_in_window(target, self.upgrade.window)
+    }
+
+    pub fn verification_sources<'a>(
+        &'a self,
+        target: &'a Release,
+    ) -> impl Iterator<Item = &'a Release> {
+        let extra_window = self
+            .active_changes(target)
+            .filter(|change| {
+                change
+                    .retired
+                    .as_ref()
+                    .is_none_or(|retired| retired >= target)
+            })
+            .filter_map(|change| change.window)
+            .max()
+            .unwrap_or(0);
+        // All windows count back from the same target, so the widest covers their union.
+        self.sources_in_window(target, self.upgrade.window.max(extra_window))
+    }
+
     pub fn requiring_sources<'a>(
         &'a self,
         change: &'a Change,
         target: &'a Release,
     ) -> impl Iterator<Item = &'a Release> {
-        self.sources(target)
+        self.sources_in_window(target, self.window_for(change))
             .filter(move |source| *source <= &change.last_legacy_writer)
     }
 

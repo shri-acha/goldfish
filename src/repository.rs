@@ -105,6 +105,13 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
             "{}: cannot change its kind or introduction, or move the last legacy writer backward",
             old.id
         );
+        if retirement {
+            ensure!(
+                old.window == current.window,
+                "{}: change its window separately from a compatibility retirement",
+                old.id
+            );
+        }
         if old.retired != current.retired {
             ensure!(
                 old.retired.is_none() && current.retired.as_ref() == Some(target),

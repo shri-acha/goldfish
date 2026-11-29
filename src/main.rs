@@ -151,7 +151,7 @@ fn status(
         .map(ToString::to_string)
         .collect::<Vec<_>>();
     println!(
-        "Target {target}; supported direct sources: {}",
+        "Target {target}; default direct upgrade sources: {}",
         if sources.is_empty() {
             "none".into()
         } else {
@@ -180,6 +180,9 @@ fn status(
             _ => println!(
                 "{id}: eligible by release window; verify a checkout with the fallback removed"
             ),
+        }
+        if let Some(window) = change.window {
+            println!("  Window override: {window}");
         }
         println!("  {}", change.reason);
     }

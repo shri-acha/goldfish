@@ -76,6 +76,12 @@ preceding release. For `external-consumer` changes, `last_legacy_writer` means
 the last release that can use the old interface. Those changes don't require
 a data migration.
 
+Set `window` in a `[[change]]` entry to override `[upgrade].window` for that
+fallback. For example, `window = 3` looks back three earlier releases even
+if the default is two. A shorter window can make the fallback eligible for
+review sooner. Both windows must be positive, and if skipped releases are
+disabled, only the preceding release counts.
+
 | Target | Supported sources | What happens to the fallback |
 | --- | --- | --- |
 | 1.2 | 1.1 | Add the fallback and migrate old data during the upgrade. |
@@ -85,6 +91,7 @@ a data migration.
 For the 1.4 check, list 1.3 in `releases`. Removing the fallback doesn't mean
 removing an already-applied migration. Check whether backups or imports can
 still bring back data in the old format.
+Change a window in a separate PR from any retirement.
 
 ## How upgrade tests run
 
@@ -93,6 +100,11 @@ run commands from a checkout you trust. Each starting release gets its own
 temporary directory in `GOLDFISH_WORK_DIR`. Commands also receive
 `GOLDFISH_SOURCE` and `GOLDFISH_TARGET` as full versions (for example `1.1.0`).
 Keep test data in the temporary directory.
+
+Goldfish tests the global upgrade window plus any extra releases covered by
+windows on changes that are still active or being retired in the target
+release. Each starting release is tested once. A shorter window never drops
+a globally supported upgrade from verification.
 
 1. `prepare` creates test data for the starting release.
 2. `upgrade` runs the application's usual upgrade command on that data.

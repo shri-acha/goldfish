@@ -11,7 +11,7 @@ pub fn run(root: &Path, policy: &Policy, target: &Release) -> Result<()> {
         .verification
         .as_ref()
         .context("missing [verification] configuration")?;
-    let sources: Vec<_> = policy.sources(target).collect();
+    let sources: Vec<_> = policy.verification_sources(target).collect();
     ensure!(
         !sources.is_empty(),
         "no supported source releases to verify for {target}"

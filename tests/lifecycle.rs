@@ -164,6 +164,84 @@ fn verifies_introduction_skipped_upgrades_and_retirement() {
 }
 
 #[test]
+fn change_window_overrides_retirement_without_dropping_global_verification() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    fs::write(
+        root.join("workflows.sh"),
+        include_str!("fixtures/workflows.sh"),
+    )
+    .unwrap();
+    let fallback = root.join("fallback.rs");
+    fs::write(&fallback, "// goldfish:compat workflow-step\n").unwrap();
+
+    let releases = r#"["1.1", "1.2", "1.3"]"#;
+    write_policy(root, releases, CHANGE, "window = 0\n");
+    expect_failure(
+        goldfish(root, &["status", "--target", "1.4"]),
+        "workflow-step: window must be positive",
+    );
+
+    write_policy(root, releases, CHANGE, "window = 3\n");
+    let output = expect_success(goldfish(root, &["status", "--target", "1.4"]));
+    assert!(output.contains("workflow-step: required for 1.1.0"));
+    let output = expect_success(goldfish(root, &["verify", "--target", "1.4"]));
+    for source in ["1.1.0", "1.2.0", "1.3.0"] {
+        assert_eq!(
+            output
+                .matches(&format!("Verified {source} -> 1.4.0"))
+                .count(),
+            1
+        );
+    }
+    let config = root.join("goldfish.toml");
+    let policy = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        policy.replace(
+            "allow_skipped_releases = true",
+            "allow_skipped_releases = false",
+        ),
+    )
+    .unwrap();
+    let output = expect_success(goldfish(root, &["status", "--target", "1.4", "--verify"]));
+    assert!(output.contains("workflow-step: eligible by release window"));
+    assert!(output.contains("Verified 1.3.0 -> 1.4.0"));
+    assert_eq!(output.matches("Verified ").count(), 1);
+
+    write_policy(root, releases, CHANGE, "window = 3\nretired = \"1.4\"\n");
+    expect_failure(
+        goldfish(root, &["check", "--target", "1.4"]),
+        "a supported source still needs the compatibility code",
+    );
+
+    let releases = r#"["1.1", "1.2"]"#;
+    write_policy(root, releases, CHANGE, "");
+    commit(root);
+    let check = ["check", "--target", "1.3", "--base", "HEAD"];
+    fs::remove_file(&fallback).unwrap();
+    let retirement = "window = 1\nretired = \"1.3\"\n";
+    write_policy(root, releases, CHANGE, retirement);
+    expect_failure(goldfish(root, &check), "change its window separately");
+
+    fs::write(&fallback, "// goldfish:compat workflow-step\n").unwrap();
+    write_policy(root, releases, CHANGE, "window = 1\n");
+    expect_success(goldfish(root, &check));
+    commit(root);
+    fs::remove_file(fallback).unwrap();
+    write_policy(root, releases, CHANGE, retirement);
+    let output = expect_success(goldfish(root, &check));
+    assert!(output.contains("Verified 1.1.0 -> 1.3.0"));
+    assert!(output.contains("Verified 1.2.0 -> 1.3.0"));
+    fs::write(root.join("lazy-migration"), "").unwrap();
+    expect_failure(
+        goldfish(root, &check),
+        "1.1.0 -> 1.3.0, assert workflow-step",
+    );
+}
+
+#[test]
 fn retains_historical_declaration_after_removing_its_assertion() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
@@ -246,6 +324,14 @@ fi
 
     let early = expect_success(issue_command(&["--target", "1.3", "--publish"]));
     assert!(early.contains("No fallbacks"));
+    fs::write(
+        root.join("goldfish.toml"),
+        format!("releases = [\"1.1\", \"1.2\", \"1.3\"]\n{policy}window = 1\n"),
+    )
+    .unwrap();
+    let preview = expect_success(issue_command(&[]));
+    assert!(preview.contains("Compatibility window: 1"));
+    assert!(preview.contains("Upgrade sources to verify: 1.2.0, 1.1.0"));
     expect_failure(
         issue_command(&["--target", "1.4", "--publish"]),
         "not listed as a published release",
