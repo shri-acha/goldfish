@@ -48,19 +48,19 @@ The check passes with the marker present. Delete the marker and run it again: Go
 
 ```mermaid
 flowchart TD
-    setup["Set up Goldfish and add check to PR CI"] --> track["Add a fallback: declare it and mark the code"]
+    setup["Set up Goldfish and add check to PR CI"] --> track["Add compatibility code: declare it and mark it"]
     track --> release["After publishing: add the release to goldfish.toml"]
     release --> review{"Ready for removal review?"}
     review -->|Not yet| release
-    review -->|Yes| remove["Open a PR: remove the fallback and record retirement"]
-    remove --> kind{"What did the fallback support?"}
-    kind -->|Saved data| upgrade["CI runs upgrade tests with the fallback removed"]
+    review -->|Yes| remove["Open a PR: remove the compatibility code and record retirement"]
+    remove --> kind{"What did the code support?"}
+    kind -->|Saved data| upgrade["CI runs upgrade tests with the code removed"]
     kind -->|Old clients| approval["Record maintainer approval in retirement_evidence"]
 ```
 
 1. **Set up once.** Run `goldfish init` in your repository. List your published releases and set how many earlier releases you support for direct upgrades. In PR CI, run `goldfish check --target <planned-version> --base <base-commit>` once the base commit contains `goldfish.toml`. The target is the version the PR is meant to ship in.
-2. **When you add a fallback, declare it and mark it.** Add a `[[change]]` entry with the last release that used the old format or interface. Use the same ID in the code comment. If the change affects saved data, configure upgrade tests that show the old data exists before the upgrade and is migrated before the app reads it. Run `goldfish verify --target <planned-version>` to test the upgrade paths locally.
+2. **When you add compatibility code, declare it and mark it.** Add a `[[change]]` entry with the last release that used the old format or interface. Use the same ID in the code comment. If the change affects saved data, configure upgrade tests that show the old data exists before the upgrade and is migrated before the app reads it. Run `goldfish verify --target <planned-version>` to test the upgrade paths locally.
 3. **After each release, update the list and review what can go.** Add the shipped version to `releases` and run `goldfish status --target <version>`. For GitHub reminders, build with `--features github-issues` and use `goldfish issues` to preview or `goldfish issues --publish` to open them from a trusted release job.
-4. **Retire the fallback in a PR.** Remove the fallback and its marker, but keep the `[[change]]` entry and set `retired` to the planned version. For saved data, `check` runs the upgrade tests with the fallback removed; keep the existing migration. For an old client interface, record the maintainer's approval link in `retirement_evidence`. Make changes to windows or verification settings in a separate PR.
+4. **Remove the compatibility code in a PR.** Remove the code and its marker, but keep the `[[change]]` entry and set `retired` to the planned version. For saved data, `check` runs the upgrade tests with the code removed; keep the existing migration. For an old client interface, record the maintainer's approval link in `retirement_evidence`. Make changes to windows or verification settings in a separate PR.
 
 See [Architecture and setup](ARCHITECTURE.md) for release windows, upgrade tests, retirement rules, and GitHub issue setup.
