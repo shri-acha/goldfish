@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          persist-credentials: false
       - run: cargo +stable test --locked
       - run: cargo +stable test --locked --all-features
       - run: cargo +stable build --locked --release --features github-issues

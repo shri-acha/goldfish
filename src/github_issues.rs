@@ -1,7 +1,7 @@
 use std::{path::Path, process::Command};
 
 use anyhow::{Context, Result, ensure};
-use goldfish::policy::{Policy, Release};
+use goldfish::policy::{ChangeKind, Policy, Release};
 
 use crate::repository;
 
@@ -83,8 +83,14 @@ pub fn run(root: &Path, policy: &Policy, target: &Release, publish: bool) -> Res
                     .join("\n\n")
             },
         );
+        let evidence = match change.kind {
+            ChangeKind::PersistedData => format!(
+                "Upgrade sources to verify: {sources}\n\nVerify supported upgrades and unsupported-upgrade rejection with the fallback removed."
+            ),
+            ChangeKind::ExternalConsumer => "Get maintainer sign-off and record a link to the retirement evidence. App upgrade tests cannot establish client compatibility.".into(),
+        };
         let body = format!(
-            "{key}\n\nTarget release: {target}\n\nCompatibility window: {}\n\nUpgrade sources to verify: {sources}\n\nLast legacy writer: {}\n\nReason: {}\n\nMarked code excerpts:\n\n{excerpts}\n\nThe release window allows a removal review. Verify the supported upgrades with the fallback removed before deleting it.\n",
+            "{key}\n\nTarget release: {target}\n\nCompatibility window: {}\n\nLast legacy writer: {}\n\nReason: {}\n\nMarked code excerpts:\n\n{excerpts}\n\n{evidence}\n",
             policy.window_for(change),
             change.last_legacy_writer,
             change.reason

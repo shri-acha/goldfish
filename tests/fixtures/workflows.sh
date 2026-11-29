@@ -9,13 +9,24 @@ case "$1" in
             echo 'could not provision the 1.2 fixture' >&2
             exit 1
         fi
-        case "$GOLDFISH_SOURCE" in
-            1.1.0) printf '%s\n' notify check-cameras dispatch > "$data" ;;
-            1.2.0|1.3.0) printf '%s\n' notify dispatch > "$data" ;;
-            *) exit 2 ;;
-        esac
+        sh "$GOLDFISH_SOURCE_DIR/write-workflow.sh" "$data"
+        if [ -f clean-legacy-fixture ] && [ "$GOLDFISH_SOURCE" = 1.1.0 ]; then
+            printf '%s\n' notify dispatch > "$data"
+        fi
         ;;
     upgrade)
+        case "$GOLDFISH_SOURCE:$GOLDFISH_TARGET" in
+            1.1.0:1.4.0|1.2.0:1.4.0)
+                if [ ! -f accept-unsupported ] && { [ -f sequential ] || {
+                    [ "$GOLDFISH_SOURCE" = 1.1.0 ] && [ ! -f extend-window ];
+                }; }; then
+                    if [ -f crash-unsupported ]; then exit 1; fi
+                    if [ -f mutate-unsupported ]; then printf '%s\n' bad >> "$data"; fi
+                    echo 'unsupported upgrade source' >&2
+                    exit 42
+                fi
+                ;;
+        esac
         if [ ! -f lazy-migration ]; then
             grep -vx check-cameras "$data" > "$data.next"
             mv "$data.next" "$data"
@@ -29,6 +40,9 @@ case "$1" in
             echo 'retired step remains in stored data' >&2
             exit 1
         fi
+        ;;
+    legacy)
+        grep -qx check-cameras "$data" || { echo 'fixture has no retired step' >&2; exit 1; }
         ;;
     snapshot) cat "$data" ;;
     *) exit 2 ;;

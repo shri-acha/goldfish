@@ -48,6 +48,14 @@ prepare = ["python3", "scripts/verify_upgrade.py", "prepare"]
 upgrade = ["python3", "scripts/verify_upgrade.py", "upgrade"]
 snapshot = ["python3", "scripts/verify_upgrade.py", "snapshot"]
 
+[verification.rejection]
+exit_code = 42
+diagnostic = "unsupported upgrade source"
+snapshot = ["python3", "scripts/verify_upgrade.py", "raw-snapshot"]
+
+[verification.legacy_present]
+workflow-step-format = ["python3", "scripts/verify_upgrade.py", "assert-legacy-workflows"]
+
 [verification.assertions]
 workflow-step-format = ["python3", "scripts/verify_upgrade.py", "assert-workflows"]
 
@@ -68,13 +76,17 @@ fallbacks and confirm which release last used the old format.
 
 ### When can a fallback go?
 
-The window counts earlier releases in `releases` with the same major version
-as the target. With `minor`, 1.2.1 doesn't count separately from 1.2. With
-`patch`, you can list it separately. Set
-`allow_skipped_releases = false` to require upgrades through the immediately
-preceding release. For `external-consumer` changes, `last_legacy_writer` means
-the last release that can use the old interface. Those changes don't require
-a data migration.
+The window counts earlier releases in `releases`. It starts with the same major
+version and can include one bridge release: the latest shipped release of the
+previous major. At 2.0, an earlier 1.x installation must upgrade to that bridge
+first. If the previous major has no shipped release in the list, there is no
+bridge. With `minor`, 1.2.1 doesn't count separately from 1.2. With `patch`, you
+can list it separately. This also applies within 0.x; 0.x to 1.0 uses the bridge
+rule. Set `allow_skipped_releases = false` to allow only the newest eligible source.
+
+List only stable versions that shipped, in order. A tag alone doesn't count;
+prereleases and never-shipped tags stay out. Keep shipped releases in the list
+even if they were later withdrawn: users may still have them.
 
 Set `window` in a `[[change]]` entry to override `[upgrade].window` for that
 fallback. For example, `window = 3` looks back three earlier releases even
@@ -90,8 +102,16 @@ disabled, only the preceding release counts.
 
 For the 1.4 check, list 1.3 in `releases`. Removing the fallback doesn't mean
 removing an already-applied migration. Check whether backups or imports can
-still bring back data in the old format.
-Change a window in a separate PR from any retirement.
+still bring back data in the old format. Goldfish assumes in-place downgrades
+after eager migrations are unsupported; restore a pre-upgrade backup instead.
+Change windows and verification settings in a separate PR from any retirement.
+Use `CODEOWNERS` and required reviews for `goldfish.toml` and the scripts it calls.
+
+For `external-consumer` changes, `last_legacy_writer` is the last release that
+can use the old interface. The window can prompt a review, but retirement needs
+maintainer sign-off. Set `retirement_evidence` to an HTTPS link to that approval
+and its evidence (for example, client contract results or a completed deprecation
+period). Goldfish checks that the link is present; reviewers check what it says.
 
 ## How upgrade tests run
 
@@ -99,27 +119,40 @@ Goldfish runs the commands in `[verification]` from your repository root. Only
 run commands from a checkout you trust. Each starting release gets its own
 temporary directory in `GOLDFISH_WORK_DIR`. Commands also receive
 `GOLDFISH_SOURCE` and `GOLDFISH_TARGET` as full versions (for example `1.1.0`).
-Keep test data in the temporary directory.
+`GOLDFISH_SOURCE_DIR` points to a disposable checkout of `v<source>` (for example
+`v1.1.0`). Fetch the release tags in CI. Goldfish prints the resolved commit for
+each fixture. Keep test data in `GOLDFISH_WORK_DIR`.
 
 Goldfish tests the global upgrade window plus any extra releases covered by
 windows on changes that are still active or being retired in the target
 release. Each starting release is tested once. A shorter window never drops
 a globally supported upgrade from verification.
 
-1. `prepare` creates test data for the starting release.
+1. `prepare` runs the tagged release's writer to create test data. On the newest
+   supported source that can still produce the old format (or the last legacy
+   writer if none are supported), `legacy_present` must find the legacy case in
+   the stored data before the upgrade.
 2. `upgrade` runs the application's usual upgrade command on that data.
 3. The assertion checks that the expected change happened without triggering
    a migration itself. It should read the data without changing it.
-4. `snapshot` prints the upgraded state in a consistent format. Goldfish reruns
-   the upgrade and checks that the assertions still pass and the output matches.
+4. `snapshot` prints the upgraded state in a consistent format. Sort records and
+   normalize incidental values in this command. Goldfish reruns the upgrade on
+   the same data and requires the assertions and snapshot to agree. This tests
+   idempotency: the second upgrade must not change the logical state.
+
+Goldfish also tests the nearest excluded shipped version, plus any excluded
+legacy fixture sources. The same upgrade command must exit with the configured
+code and emit the configured stderr line. The separate rejection snapshot must
+capture all persisted state without normalizing away changes. It must match
+before and after rejection. A generic failure does not count as rejection.
 
 The `migration` field records the application's migration ID. The commands
 and assertions check what happened to the test data. A passing test says
 nothing about whether your production installations have upgraded.
 
-Goldfish runs the assertion through the release that removes the fallback.
-Once you publish a later release, you can delete the assertion and keep the
-`[[change]]` entry as a record.
+Persisted-data introductions and retirements require both assertions. Once you
+publish a later release, you can delete the retired entry's assertions and keep
+the `[[change]]` entry as a record.
 
 Run the example with `cargo test --test lifecycle`.
 
@@ -164,3 +197,5 @@ separate commit after publishing, run `goldfish issues --publish` in that
 checkout instead. For a same-repository destination, give the job
 `contents: read` and `issues: write`. Use one Actions `concurrency` group for
 issue publishing so two runs cannot both open the same issue.
+Run issue publishing only from trusted release jobs. Run PR verification without
+secrets or persisted Git credentials; never run fork code in a privileged job.

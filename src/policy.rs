@@ -77,10 +77,11 @@ pub struct Change {
     pub reason: String,
     pub window: Option<usize>,
     pub migration: Option<String>,
+    pub retirement_evidence: Option<String>,
     pub retired: Option<Release>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Verification {
     pub prepare: Vec<String>,
@@ -88,6 +89,17 @@ pub struct Verification {
     pub snapshot: Vec<String>,
     #[serde(default)]
     pub assertions: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub legacy_present: BTreeMap<String, Vec<String>>,
+    pub rejection: Option<Rejection>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Rejection {
+    pub exit_code: u8,
+    pub diagnostic: String,
+    pub snapshot: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,12 +177,27 @@ impl Policy {
                     retired > &change.introduced,
                     "{id}: retired must follow introduced"
                 );
-                ensure!(
-                    self.requiring_sources(change, retired).next().is_none(),
-                    "{id}: cannot retire in {retired}; a supported source still needs the compatibility code"
-                );
+                match change.kind {
+                    ChangeKind::PersistedData => ensure!(
+                        self.requiring_sources(change, retired).next().is_none(),
+                        "{id}: cannot retire in {retired}; a supported source still needs the compatibility code"
+                    ),
+                    ChangeKind::ExternalConsumer => ensure!(
+                        change
+                            .retirement_evidence
+                            .as_deref()
+                            .is_some_and(|evidence| {
+                                evidence.strip_prefix("https://").is_some_and(|link| {
+                                    !link.is_empty() && !link.contains(char::is_whitespace)
+                                })
+                            }),
+                        "{id}: external-consumer retirement requires a retirement_evidence HTTPS link"
+                    ),
+                }
             }
-            if self.compat.require_eager_migration && change.kind == ChangeKind::PersistedData {
+            if change.kind == ChangeKind::PersistedData
+                && (self.compat.require_eager_migration || change.retired.is_some())
+            {
                 ensure!(
                     change
                         .migration
@@ -191,9 +218,28 @@ impl Policy {
                             .is_some_and(|v| v.assertions.contains_key(id)),
                     "{id}: a verification assertion is required"
                 );
+                ensure!(
+                    previously_retired
+                        || self
+                            .verification
+                            .as_ref()
+                            .is_some_and(|v| v.legacy_present.contains_key(id)),
+                    "{id}: a legacy_present assertion is required"
+                );
             }
         }
         if let Some(v) = &self.verification {
+            if let Some(rejection) = &v.rejection {
+                ensure!(
+                    (1..=125).contains(&rejection.exit_code),
+                    "verification.rejection.exit_code must be between 1 and 125"
+                );
+                ensure!(
+                    !rejection.diagnostic.trim().is_empty()
+                        && !rejection.diagnostic.contains(['\r', '\n']),
+                    "verification.rejection.diagnostic must be a nonempty stderr line"
+                );
+            }
             for (name, command) in [
                 ("prepare", &v.prepare),
                 ("upgrade", &v.upgrade),
@@ -201,8 +247,14 @@ impl Policy {
             ]
             .into_iter()
             .chain(
+                v.rejection
+                    .iter()
+                    .map(|rejection| ("rejection.snapshot", &rejection.snapshot)),
+            )
+            .chain(
                 v.assertions
                     .iter()
+                    .chain(&v.legacy_present)
                     .map(|(id, command)| (id.as_str(), command)),
             ) {
                 ensure!(
@@ -212,7 +264,7 @@ impl Policy {
                     "{name}: verification command is empty"
                 );
             }
-            for id in v.assertions.keys() {
+            for id in v.assertions.keys().chain(v.legacy_present.keys()) {
                 ensure!(
                     ids.contains_key(id),
                     "verification assertion for unknown change: {id}"
@@ -245,10 +297,18 @@ impl Policy {
         } else {
             1
         };
+        let bridge = target.0.major.checked_sub(1).and_then(|major| {
+            self.releases
+                .iter()
+                .rev()
+                .find(|release| release.0.major == major)
+        });
         self.releases
             .iter()
             .rev()
-            .filter(move |release| release.0.major == target.0.major && *release < target)
+            .filter(move |release| {
+                (release.0.major == target.0.major && *release < target) || Some(*release) == bridge
+            })
             .take(count)
     }
 
@@ -263,10 +323,11 @@ impl Policy {
         let extra_window = self
             .active_changes(target)
             .filter(|change| {
-                change
-                    .retired
-                    .as_ref()
-                    .is_none_or(|retired| retired >= target)
+                change.kind == ChangeKind::PersistedData
+                    && change
+                        .retired
+                        .as_ref()
+                        .is_none_or(|retired| retired >= target)
             })
             .filter_map(|change| change.window)
             .max()
@@ -288,5 +349,18 @@ impl Policy {
         self.changes
             .iter()
             .filter(move |change| &change.introduced <= target)
+    }
+
+    pub fn data_changes<'a>(&'a self, target: &'a Release) -> impl Iterator<Item = &'a Change> {
+        self.active_changes(target).filter(move |change| {
+            change.kind == ChangeKind::PersistedData
+                && change
+                    .retired
+                    .as_ref()
+                    .is_none_or(|retired| retired >= target)
+                && (self.compat.require_eager_migration
+                    || &change.introduced == target
+                    || change.retired.as_ref() == Some(target))
+        })
     }
 }

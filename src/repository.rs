@@ -65,7 +65,9 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
     )?;
     let oid = std::str::from_utf8(&oid)?.trim();
     let previous = git(root, &["show", &format!("{oid}:{CONFIG}")])?;
-    let previous = Policy::parse(std::str::from_utf8(&previous)?).context("invalid base policy")?;
+    // Compare the recorded declarations even if the base predates current validation rules.
+    let previous: Policy =
+        toml::from_str(std::str::from_utf8(&previous)?).context("invalid base policy")?;
     ensure!(
         policy.releases.starts_with(&previous.releases),
         "published release history must be append-only"
@@ -85,6 +87,10 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
         ensure!(
             policy.releases == previous.releases,
             "record newly published releases separately from a compatibility retirement"
+        );
+        ensure!(
+            policy.verification == previous.verification,
+            "change verification settings separately from a compatibility retirement"
         );
     }
     for old in &previous.changes {
@@ -111,11 +117,24 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
                 "{}: change its window separately from a compatibility retirement",
                 old.id
             );
+            ensure!(
+                old.last_legacy_writer == current.last_legacy_writer
+                    && old.migration == current.migration,
+                "{}: change its last legacy writer or migration separately from retirement",
+                old.id
+            );
         }
         if old.retired != current.retired {
             ensure!(
                 old.retired.is_none() && current.retired.as_ref() == Some(target),
                 "{}: newly recorded retirement must match the target, and recorded retirements cannot be changed",
+                old.id
+            );
+        }
+        if old.retired.is_some() {
+            ensure!(
+                old.retirement_evidence == current.retirement_evidence,
+                "{}: recorded retirement evidence cannot be changed",
                 old.id
             );
         }

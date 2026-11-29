@@ -23,8 +23,16 @@ prepare = ["sh", "workflows.sh", "prepare"]
 upgrade = ["sh", "workflows.sh", "upgrade"]
 snapshot = ["sh", "workflows.sh", "snapshot"]
 
+[verification.rejection]
+exit_code = 42
+diagnostic = "unsupported upgrade source"
+snapshot = ["sh", "workflows.sh", "snapshot"]
+
 [verification.assertions]
 workflow-step = ["sh", "workflows.sh", "assert"]
+
+[verification.legacy_present]
+workflow-step = ["sh", "workflows.sh", "legacy"]
 
 [[change]]
 id = "workflow-step"
@@ -70,6 +78,22 @@ fn commit(root: &Path) {
     );
 }
 
+fn tag_writers(root: &Path) {
+    for (tag, steps) in [
+        ("v1.1.0", "notify check-cameras dispatch"),
+        ("v1.2.0", "notify dispatch"),
+        ("v1.3.0", "notify dispatch"),
+    ] {
+        fs::write(
+            root.join("write-workflow.sh"),
+            format!("# {tag}\nprintf '%s\\n' {steps} > \"$1\"\n"),
+        )
+        .unwrap();
+        commit(root);
+        git(root, &["tag", tag]);
+    }
+}
+
 fn goldfish(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_goldfish"))
         .arg("--root")
@@ -102,6 +126,7 @@ fn verifies_introduction_skipped_upgrades_and_retirement() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
     git(root, &["init", "-q"]);
+    tag_writers(root);
     write_policy(root, r#"["1.1"]"#, "", "");
     commit(root);
 
@@ -114,6 +139,12 @@ fn verifies_introduction_skipped_upgrades_and_retirement() {
     fs::write(&fallback, "// goldfish:compat workflow-step\nfn skip(step: &str) -> bool { step == \"check-cameras\" }\n").unwrap();
     write_policy(root, r#"["1.1"]"#, CHANGE, "");
     let check_introduction = ["check", "--target", "1.2", "--base", "HEAD"];
+    fs::write(root.join("clean-legacy-fixture"), "").unwrap();
+    expect_failure(
+        goldfish(root, &check_introduction),
+        "fixture has no retired step",
+    );
+    fs::remove_file(root.join("clean-legacy-fixture")).unwrap();
     fs::write(root.join("lazy-migration"), "").unwrap();
     expect_failure(
         goldfish(root, &check_introduction),
@@ -158,9 +189,91 @@ fn verifies_introduction_skipped_upgrades_and_retirement() {
     fs::write(root.join("broken-source-fixture"), "").unwrap();
     expect_failure(goldfish(root, &check_retirement), "1.2.0 -> 1.4.0, prepare");
     fs::remove_file(root.join("broken-source-fixture")).unwrap();
+    let config = root.join("goldfish.toml");
+    let retirement = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        retirement.replace("exit_code = 42", "exit_code = 43"),
+    )
+    .unwrap();
+    expect_failure(
+        goldfish(root, &check_retirement),
+        "change verification settings separately",
+    );
+    fs::write(
+        &config,
+        retirement.replace("strip-check-cameras", "other-migration"),
+    )
+    .unwrap();
+    expect_failure(
+        goldfish(root, &check_retirement),
+        "change its last legacy writer or migration separately",
+    );
+    fs::write(&config, &retirement).unwrap();
+    for (flag, error) in [
+        ("clean-legacy-fixture", "fixture has no retired step"),
+        ("accept-unsupported", "expected unsupported upgrade"),
+        ("crash-unsupported", "expected unsupported upgrade"),
+        ("mutate-unsupported", "rejected upgrade changed stored data"),
+    ] {
+        fs::write(root.join(flag), "").unwrap();
+        expect_failure(goldfish(root, &check_retirement), error);
+        fs::remove_file(root.join(flag)).unwrap();
+    }
     let output = expect_success(goldfish(root, &check_retirement));
     assert!(output.contains("1.2.0 -> 1.4.0") && output.contains("1.3.0 -> 1.4.0"));
-    assert!(!output.contains("1.1.0 ->"));
+    assert!(output.contains("Verified rejection of 1.1.0 -> 1.4.0"));
+    assert!(output.contains("Prepared 1.1.0 fixture from refs/tags/v1.1.0 at"));
+    git(root, &["tag", "-d", "v1.1.0"]);
+    expect_failure(
+        goldfish(root, &check_retirement),
+        "missing source tag v1.1.0",
+    );
+}
+
+#[test]
+fn external_consumer_retires_with_signoff_instead_of_upgrade_fixtures() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let change = r#"
+[[change]]
+id = "old-client"
+kind = "external-consumer"
+introduced = "1.2"
+last_legacy_writer = "1.1"
+reason = "Old clients send the retired request format."
+"#;
+    write_policy(root, r#"["1.1", "1.2"]"#, change, "retired = \"1.3\"\n");
+    let args = ["check", "--target", "1.3"];
+    expect_failure(
+        goldfish(root, &args),
+        "requires a retirement_evidence HTTPS link",
+    );
+    write_policy(
+        root,
+        r#"["1.1", "1.2"]"#,
+        change,
+        "retired = \"1.3\"\nretirement_evidence = \"https://example.com/approval\"\n",
+    );
+    expect_success(goldfish(root, &args));
+}
+
+#[test]
+fn major_upgrade_bridge_uses_one_slot_in_the_window() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write_policy(root, r#"["0.7", "0.8", "0.9", "1.0", "1.1"]"#, "", "");
+    let output = expect_success(goldfish(root, &["status", "--target", "1.2"]));
+    assert!(output.ends_with("1.1.0, 1.0.0\n"));
+
+    write_policy(root, r#"["0.7", "0.8", "0.9", "1.0"]"#, "", "");
+    let output = expect_success(goldfish(root, &["status", "--target", "1.1"]));
+    assert!(output.ends_with("1.0.0, 0.9.0\n"));
+
+    write_policy(root, r#"["0.7", "0.8", "0.9"]"#, "", "");
+    let output = expect_success(goldfish(root, &["status", "--target", "1.0"]));
+    assert!(output.ends_with(": 0.9.0\n"));
 }
 
 #[test]
@@ -168,6 +281,7 @@ fn change_window_overrides_retirement_without_dropping_global_verification() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
     git(root, &["init", "-q"]);
+    tag_writers(root);
     fs::write(
         root.join("workflows.sh"),
         include_str!("fixtures/workflows.sh"),
@@ -186,6 +300,7 @@ fn change_window_overrides_retirement_without_dropping_global_verification() {
     write_policy(root, releases, CHANGE, "window = 3\n");
     let output = expect_success(goldfish(root, &["status", "--target", "1.4"]));
     assert!(output.contains("workflow-step: required for 1.1.0"));
+    fs::write(root.join("extend-window"), "").unwrap();
     let output = expect_success(goldfish(root, &["verify", "--target", "1.4"]));
     for source in ["1.1.0", "1.2.0", "1.3.0"] {
         assert_eq!(
@@ -205,10 +320,13 @@ fn change_window_overrides_retirement_without_dropping_global_verification() {
         ),
     )
     .unwrap();
+    fs::write(root.join("sequential"), "").unwrap();
     let output = expect_success(goldfish(root, &["status", "--target", "1.4", "--verify"]));
     assert!(output.contains("workflow-step: eligible by release window"));
     assert!(output.contains("Verified 1.3.0 -> 1.4.0"));
-    assert_eq!(output.matches("Verified ").count(), 1);
+    assert_eq!(output.matches("Verified rejection of ").count(), 2);
+    fs::remove_file(root.join("sequential")).unwrap();
+    fs::remove_file(root.join("extend-window")).unwrap();
 
     write_policy(root, releases, CHANGE, "window = 3\nretired = \"1.4\"\n");
     expect_failure(

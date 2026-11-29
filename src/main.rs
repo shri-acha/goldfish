@@ -118,11 +118,8 @@ fn run(cli: Cli) -> Result<()> {
                 repository::compare_base(&root, base, &policy, target)?;
             }
             repository::check(&policy, &repository::scan(&root)?, target)?;
-            if policy.changes.iter().any(|change| {
-                change.retired.as_ref() == Some(target)
-                    || (&change.introduced == target
-                        && policy.compat.require_eager_migration
-                        && change.kind == ChangeKind::PersistedData)
+            if policy.data_changes(target).any(|change| {
+                change.retired.as_ref() == Some(target) || &change.introduced == target
             }) {
                 verify::run(&root, &policy, target)?;
             }
@@ -170,11 +167,17 @@ fn status(
             .collect::<Vec<_>>();
         match &change.retired {
             Some(retired) if retired < target => println!("{id}: retired in {retired}"),
+            Some(retired) if retired == target && change.kind == ChangeKind::ExternalConsumer => {
+                println!("{id}: retirement declared with external-consumer evidence")
+            }
             Some(retired) if retired == target && verify => {
                 println!("{id}: retirement verified on supported fixtures")
             }
             Some(retired) if retired == target => {
                 println!("{id}: retirement declared; missing verification in this run")
+            }
+            _ if change.kind == ChangeKind::ExternalConsumer => {
+                println!("{id}: external-consumer retirement requires maintainer sign-off")
             }
             _ if !requiring.is_empty() => println!("{id}: required for {}", requiring.join(", ")),
             _ => println!(
