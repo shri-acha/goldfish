@@ -8,13 +8,13 @@ Build Goldfish from this checkout with `cargo install --path . --locked`. Run th
 
 Say version `1.1` was the last client to send `name`. In `1.2`, clients send `display_name`, but the server still accepts the old field:
 
-```python
-def display_name(request):
-    if "display_name" in request:
-        return request["display_name"]
-    # goldfish:compat old-name-field
-    return request["name"]
-```
+> ```python
+> def display_name(request):
+>     if "display_name" in request:
+>         return request["display_name"]
+>     # goldfish:compat old-name-field
+>     return request["name"]
+> ```
 
 Save that code as `app.py` and put this in `goldfish.toml`:
 
