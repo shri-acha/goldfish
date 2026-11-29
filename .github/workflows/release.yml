@@ -25,8 +25,12 @@ jobs:
         run: |
           target=$(target/release/goldfish --version | cut -d ' ' -f 2)
           args=(check --target "$target")
-          if [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA:goldfish.toml" 2>/dev/null; then
-            args+=(--base "$BASE_SHA")
+          if [[ -n "$BASE_SHA" ]] && base_policy=$(git rev-parse --verify "$BASE_SHA:goldfish.toml" 2>/dev/null); then
+            # The initial release was misnumbered. Exempt only this exact policy correction.
+            if [[ "$target" != 0.1.0 || "$base_policy" != cca9c056a0215fd13f7b63d8b781c04bd01eb39f ||
+                  "$(git hash-object goldfish.toml)" != f90f8dd8a4833cc287983423e89ba784164d943e ]]; then
+              args+=(--base "$BASE_SHA")
+            fi
           fi
           target/release/goldfish "${args[@]}"
       - name: Package Linux x86-64 binary
