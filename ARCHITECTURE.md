@@ -1,0 +1,89 @@
+# Goldfish architecture and setup
+
+Goldfish reads a repository's compatibility policy, checks the code marked by that policy, and runs the repository's own upgrade commands. It can also open GitHub issues when a fallback is due for review. The application still owns its migrations and decides which upgrades it accepts.
+
+## Commands and components
+
+| Component | What it does |
+| --- | --- |
+| [`src/main.rs`](src/main.rs) | Handles CLI commands and selects the target release. `init` writes a starter policy; `status` reports defaults and per-change decisions; `check` checks the policy and markers and runs tests for persisted-data entries introduced or retired in the target; `verify` runs the configured tests explicitly. `status --verify` runs them too. |
+| [`src/policy.rs`](src/policy.rs) | Parses `goldfish.toml`, validates release history and change entries, and calculates upgrade sources and retirement eligibility. |
+| [`src/repository.rs`](src/repository.rs) | Reads the policy from Git, compares it with `--base`, and checks marker comments in the working tree. |
+| [`src/verify.rs`](src/verify.rs) | Prepares fixtures from tagged releases and checks successful upgrades, retries, and rejected upgrades. |
+| [`src/github_issues.rs`](src/github_issues.rs) | Previews or opens removal-review issues using `gh`. Enabled with the `github-issues` Cargo feature. |
+
+Commands look for `goldfish.toml` in the current repository. Use `--root <path>` to point them at another checkout. Targets can be the latest published release or a newer planned release; use the matching checkout when checking an older release. `issues` only accepts a published release listed in the policy.
+
+## Release history and upgrade windows
+
+- `releases` lists stable versions that shipped, in increasing order. A tag alone doesn't add a version. Keep withdrawn releases in the list if they shipped. Prereleases don't count.
+- `[upgrade].window` is the default number of earlier releases to consider. With `release_unit = "minor"`, list release-line versions like `1.2` instead of individual patches. With `"patch"`, each listed patch can count. The same rules apply within `0.x`.
+- Goldfish takes the newest earlier releases in the target's major version first. The latest shipped release of the immediately preceding major can fill one slot. For example, `2.0` can take the latest `1.x` directly, while an older `1.x` must upgrade to that bridge first. `0.x` to `1.0` follows the same rule. With `allow_skipped_releases = false`, only the newest eligible source counts.
+- A positive `window` on a `[[change]]` replaces the default **for that entry's retirement decision**. Verification always tests the global paths plus any extra paths from longer persisted-data windows for entries still active or being retired in the target. Shorter overrides never drop a global test path.
+
+## Tracking and retiring code
+
+Each `[[change]]` records a unique ID, a kind, a reason, the release that introduced the fallback (`introduced`), and the last release that wrote the old format or used the old interface (`last_legacy_writer`). Put `goldfish:compat <id>` on its own comment line immediately above each branch or helper that implements the fallback. Supported comment prefixes are `#`, `//`, and `--`. Goldfish scans tracked files and new files Git doesn't ignore. It can check marked code against the policy; reviewers still need to spot unmarked fallbacks.
+
+- **`persisted-data`:** The window no longer requires the fallback when none of the entry's upgrade sources are at or before `last_legacy_writer`. Remove the code and markers, keep the entry, and set `retired` to the target release. `check` runs verification on that checkout. Keep existing migrations, and consider whether backups or imports can bring back old data. Goldfish assumes in-place downgrades after eager migration aren't supported; restoring a pre-upgrade backup is a separate recovery path.
+- **`external-consumer`:** The window can prompt review. Retirement requires an HTTPS `retirement_evidence` link to maintainer sign-off, such as approval based on client contract tests or a completed deprecation period. Goldfish checks that the link is present; reviewers assess the evidence. App upgrade tests are not required for this kind of retirement.
+
+### What `--base` protects
+
+`goldfish check --target <version> --base <base-commit>` compares the current policy with the policy in the base commit. Release history is append-only. Existing entries keep their kind and introduction release; their last legacy writer cannot move backward. Recorded retirements and their evidence stay in the policy. New entries must be introduced in the target release.
+
+A PR that records a retirement cannot also change releases, upgrade or compatibility settings, verification settings, or existing entries' windows, migration IDs, or last legacy writers. Use required review for `goldfish.toml` and the scripts it calls: the comparison checks the configuration, not whether a script still tests what it claims.
+
+## Persisted-data verification
+
+For a persisted-data entry, record the app's actual `migration` ID. Introductions and retirements need two read-only checks keyed by the change ID. For example, for a change called `task-completion`:
+
+```toml
+[verification]
+prepare = ["python3", "verify_upgrade.py", "prepare"]
+upgrade = ["python3", "verify_upgrade.py", "upgrade"]
+snapshot = ["python3", "verify_upgrade.py", "snapshot"]
+
+[verification.legacy_present]
+task-completion = ["python3", "verify_upgrade.py", "assert-missing-completed"]
+
+[verification.assertions]
+task-completion = ["python3", "verify_upgrade.py", "assert-all-completed-fields-present"]
+
+[verification.rejection]
+exit_code = 42
+diagnostic = "unsupported upgrade source"
+snapshot = ["python3", "verify_upgrade.py", "raw-snapshot"]
+```
+
+These commands are supplied by the project. Goldfish runs them from the repository root and passes:
+
+| Variable | Meaning |
+| --- | --- |
+| `GOLDFISH_SOURCE` | Full starting version, such as `1.1.0`. |
+| `GOLDFISH_TARGET` | Full version being checked. |
+| `GOLDFISH_SOURCE_DIR` | Disposable checkout of `v<source>`, such as `v1.1.0`. Fetch these tags in CI. |
+| `GOLDFISH_WORK_DIR` | Fresh directory for this source's fixture data. |
+
+Goldfish prints the commit behind each source tag. `prepare` should run that checkout's writer to create test data. For each change, `legacy_present` must find the old format in the newest supported source at or before `last_legacy_writer`, or in the last legacy writer's fixture if no such source is supported.
+
+**Supported sources:** Goldfish runs `upgrade`, checks the stored data immediately, and captures the snapshot. The assertion must inspect the stored data before an app read can convert it. Goldfish then runs the same upgrade again on the same data, repeats the assertions, and compares snapshots. This checks idempotency: a second upgrade must leave the same logical state. The snapshot command can sort records or normalize incidental values.
+
+**Excluded sources:** Goldfish tests the newest excluded shipped release and any additional excluded sources used to show that legacy data exists. When there is an excluded source to test, `[verification.rejection]` is required. The same `upgrade` command must return the configured nonzero exit code and emit the configured line on stderr. The rejection snapshot must capture all persisted state without hiding changes; its output must match before and after the attempt.
+
+Once a later release ships, the retired entry's assertions can be removed while the declaration stays. Test results apply to the fixtures and versions exercised; they don't demonstrate that production users have upgraded. See [`tests/lifecycle.rs`](tests/lifecycle.rs) and [`tests/fixtures/workflows.sh`](tests/fixtures/workflows.sh) for a runnable example (`cargo test --locked --all-features`).
+
+## CI and GitHub review issues
+
+Run `check --base` in PR CI using the planned version. Fetch the release tags for fixture generation and run project verification without secrets or persisted Git credentials.
+
+To enable issue reminders, build with `cargo install --path . --locked --features github-issues` and configure the destination:
+
+```toml
+[github_issues]
+repository = "owner/repo"
+```
+
+`goldfish issues` previews candidates for the latest release listed in `releases`. Run `goldfish issues --target 1.4 --publish` to open missing issues with `gh`. It shows marked code and the checks reviewers should use. An existing issue for the same change ID, even if closed, prevents duplicates.
+
+Run publishing from a trusted GitHub Actions job triggered after a release is published and listed in `goldfish.toml`. If the list is updated in a later commit, use that checkout instead. For same-repository publishing, give the job `contents: read` and `issues: write`, set `GH_TOKEN`, and use one concurrency group so two jobs can't open the same issue at once. Goldfish's own branch pushes run CI; only stable `vMAJOR.MINOR.PATCH` tags trigger release publishing.
