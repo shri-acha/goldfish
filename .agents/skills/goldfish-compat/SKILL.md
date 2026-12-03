@@ -1,15 +1,26 @@
 ---
 name: goldfish-compat
-description: Use when adding or changing a temporary fallback, adapter, or migration for an older client, release, API, or saved format. Determine whether compatibility is needed, then declare and mark it for Goldfish.
+description: Use when adding, changing, reviewing, or retiring a temporary fallback, adapter, or migration for an older client, release, API, or saved format. Register and mark compatibility code, check release windows, and verify retirement with Goldfish.
 ---
 
 # Add a compatibility fallback
 
 1. **Identify what needs it.** Read the proposed branch and its callers, then consult the relevant `README.md`, `AGENTS.md`, domain guides such as `AGENTS_KNOWLEDGE.md`, linked issue, and tests or historical producers. Name the supported older consumer or stored format, explain what would break without the fallback, and cite the evidence in the change summary. A generic retry, error fallback, or `TODO` is not evidence of a legacy contract. If the compatibility promise or last affected release is unclear, surface the question before introducing a speculative fallback.
 2. **Keep the fallback narrow.** Select it only for the confirmed older input or consumer. Keep the current path and current writers on the new contract. Verify both cases using the repository's usual tests: an older example still works, and current inputs still take the current path.
-3. **Declare and mark it.** Read the target repository's `goldfish.toml` and reuse any existing `[[change]]` for the same obligation. Otherwise add one unique lowercase hyphenated `id`, choose `kind = "persisted-data"` or `"external-consumer"`, and set `introduced`, `last_legacy_writer`, and a specific `reason`. `introduced` is the target release adding the fallback; `last_legacy_writer` is the last published release that can write the older format or use the older contract. Confirm both against the project's release history. If policy is absent, ask for the release policy and history before bootstrapping it with `goldfish init`. Goldfish reads TOML.
-4. **Prove the migration is eager.** For persisted data, use the project's normal upgrade procedure and record the real migration ID in `migration`. Configure `prepare` to run the tagged release's writer from `GOLDFISH_SOURCE_DIR`. Add a read-only `[verification.legacy_present]` command keyed by the change ID to prove the old format exists before upgrade, and a read-only `[verification.assertions]` command to prove it is gone immediately after upgrade, before an app read can convert it. Configure `[verification.rejection]` for unsupported direct upgrades. External consumers need maintainer sign-off and a `retirement_evidence` link at retirement instead of migration tests.
+3. **Confirm the release policy.** Read the target repository's `goldfish.toml` and reuse any existing `[[change]]` for the same obligation. If policy is absent, ask for the release policy and history before bootstrapping it with `goldfish init`. Confirm the planned introduction release and the last published release that wrote the old format or used the old contract. Inherit `[upgrade].window` by default. Use a per-change override only when there is a specific support obligation that justifies it; it sets this change's review window independently of other changes.
+4. **Register and mark it.** For a new obligation, choose a unique lowercase hyphenated ID and kind (`persisted-data` or `external-consumer`). For persisted data, prepare real migration verification before registering; see below. Run `goldfish add` from the target repository root, then place the printed marker above each fallback. Leave `retired` unset.
 5. **Run Goldfish.** From the target repository root, run `goldfish check --target <release>`. In a PR, add `--base <base-commit>` if that commit already contains `goldfish.toml`. For persisted-data changes, also run `goldfish verify --target <release>` against the configured fixtures so skipped-release paths and retries are checked. Report the results and any checks you couldn't run.
+
+```sh
+goldfish add old-client-field --kind external-consumer --introduced 1.2 \
+  --last-legacy-writer 1.1 --reason 'Version 1.1 clients send the old field'
+```
+
+Pass `--window <releases>` when the change needs an override. For persisted data, use `--kind persisted-data --migration <migration-id>`.
+
+## Verify persisted-data migrations
+
+Use the application's normal upgrade procedure and its real migration ID. Configure `[verification]` with `prepare`, `upgrade`, and `snapshot` commands. Have `prepare` run the tagged release's writer from `GOLDFISH_SOURCE_DIR`. Before registering, add two read-only commands keyed by the change ID: `[verification.legacy_present]` proves the old format exists before upgrade, and `[verification.assertions]` proves it is gone immediately after upgrade, before an app read can convert it. Configure `[verification.rejection]` when there are unsupported direct upgrade sources to test.
 
 ## Exact marker syntax
 
@@ -17,4 +28,8 @@ Use a standalone comment immediately above each temporary branch or helper carry
 
 For example, put `# goldfish:compat workflow-step-format` immediately above the Python branch that handles a retired workflow step. Languages with `//` comments use `// goldfish:compat workflow-step-format`; SQL-style comments use `-- goldfish:compat workflow-step-format`. If the source language has no supported comment form, flag that limitation instead of inserting invalid syntax.
 
-Leave `retired` unset when adding the fallback. When the release window eventually allows removal, verify the supported upgrades with the fallback removed before treating the retirement as complete.
+## Review and retire fallbacks
+
+After a release ships, add it to `releases` and run `goldfish status --target <release> --review-only`. Add `--json` for CI, or omit `--review-only` to see which releases still require each fallback. With a two-release minor window, a fallback that last supported `1.1` enters review at `1.4`; with a three-release override it enters at `1.5`, assuming consecutive releases and skipped upgrades are allowed. Each change enters review independently.
+
+Use GitHub issues to coordinate removal. Goldfish can open reminders when changes enter the queue, and CI checks the retirement itself. When retiring a fallback, remove its code and markers, keep the declaration, and set `retired` to the planned release. Keep existing migrations and run `goldfish check --target <release> --base <base-commit>` on the removal checkout to verify persisted-data upgrades. For external consumers, record the maintainer's sign-off as an HTTPS `retirement_evidence` link. Make window and verification-setting changes separately from retirement.
