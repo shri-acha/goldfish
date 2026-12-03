@@ -13,7 +13,7 @@ pub const CONFIG: &str = "goldfish.toml";
 pub type Markers = BTreeMap<String, Vec<Marker>>;
 
 pub struct Marker {
-    location: String,
+    pub location: String,
     #[cfg(feature = "github-issues")]
     pub excerpt: String,
 }

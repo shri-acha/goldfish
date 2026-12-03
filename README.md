@@ -48,15 +48,30 @@ The check passes with the marker present. Delete the marker and run it again: Go
 
 ```mermaid
 flowchart TD
-    setup["Set up Goldfish and add check to PR CI"] --> track["Add compatibility code: declare it and mark it"]
-    track --> release["After publishing: add the release to goldfish.toml"]
-    release --> review{"Ready for removal review?"}
-    review -->|Not yet| release
-    review -->|Yes| remove["Open a PR: remove the compatibility code and record retirement"]
-    remove --> kind{"What did the code support?"}
-    kind -->|Saved data| upgrade["CI runs upgrade tests with the code removed"]
-    kind -->|Old clients| approval["Record maintainer approval in retirement_evidence"]
+    start["1.1: last release that needs both fallbacks"] --> add["1.2: register and mark both changes"]
+    add --> a["Old saved format: default window of 2 releases"]
+    add --> b["Old client field: override window of 3 releases"]
+    a --> a13["1.3: keep saved-format fallback"]
+    b --> b13["1.3: keep client fallback"]
+    a13 --> a14["1.4: review saved-format fallback"]
+    b13 --> b14["1.4: keep client fallback"]
+    a14 --> test["Test upgrades with fallback removed before retirement"]
+    b14 --> b15["1.5: review client fallback"]
+    b15 --> approval["Record maintainer sign-off before retirement"]
 ```
+
+The two windows run concurrently. With consecutive minor releases and skipped upgrades allowed, `1.1` leaves the default window at `1.4` and the longer window at `1.5`. Each change enters the review queue independently and stays there until retirement is recorded.
+
+Use `goldfish add` to register a change without editing the declaration by hand:
+
+```sh
+goldfish add old-client-field --kind external-consumer --introduced 1.2 \
+  --last-legacy-writer 1.1 --reason 'Older clients still send this field' --window 3
+```
+
+Omit `--window` to inherit the project default. For persisted data with eager migration enabled, configure the real upgrade commands and both per-change assertions first, then pass the application’s migration ID with `--migration`. Goldfish validates the completed declaration before writing it and prints the marker to place above the fallback.
+
+Run `goldfish status --target 1.4 --review-only` to see which changes need review and where they are marked. Add `--json` for CI; an empty queue is reported as `"changes": []`. Use `--verify` separately to run the project’s upgrade commands.
 
 1. **Set up once.** Run `goldfish init` in your repository. List your published releases and set how many earlier releases you support for direct upgrades. In PR CI, run `goldfish check --target <planned-version> --base <base-commit>` once the base commit contains `goldfish.toml`. The target is the version the PR is meant to ship in.
 2. **When you add compatibility code, declare it and mark it.** Add a `[[change]]` entry with the last release that used the old format or interface. Use the same ID in the code comment. If the change affects saved data, configure upgrade tests that show the old data exists before the upgrade and is migrated before the app reads it. Run `goldfish verify --target <planned-version>` to test the upgrade paths locally.

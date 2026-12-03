@@ -29,9 +29,7 @@ pub fn run(root: &Path, policy: &Policy, target: &Release, publish: bool) -> Res
     repository::check(policy, &markers, target)?;
     let candidates: Vec<_> = policy
         .active_changes(target)
-        .filter(|change| {
-            change.retired.is_none() && policy.requiring_sources(change, target).next().is_none()
-        })
+        .filter(|change| policy.due_for_review(change, target))
         .collect();
     if candidates.is_empty() {
         println!("No fallbacks are due for removal review at {target}.");

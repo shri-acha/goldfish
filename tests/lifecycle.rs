@@ -376,6 +376,103 @@ fn retains_historical_declaration_after_removing_its_assertion() {
 }
 
 #[test]
+fn registered_changes_enter_the_review_queue_independently() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let verification = CHANGE.split_once("[[change]]").unwrap().0;
+    write_policy(root, r#"["1.1"]"#, verification, "");
+    let persisted = [
+        "add",
+        "workflow-step",
+        "--kind",
+        "persisted-data",
+        "--introduced",
+        "1.2",
+        "--last-legacy-writer",
+        "1.1",
+        "--reason",
+        "Saved workflow needs migration",
+    ];
+    let path = root.join("goldfish.toml");
+    let before = fs::read_to_string(&path).unwrap();
+    expect_failure(
+        goldfish(root, &persisted),
+        "an eager migration ID is required",
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    let mut args = persisted.to_vec();
+    args.extend(["--migration", "strip-check-cameras"]);
+    let output = expect_success(goldfish(root, &args));
+    assert!(output.contains("goldfish:compat workflow-step"));
+    let external = [
+        "add",
+        "old-client",
+        "--kind",
+        "external-consumer",
+        "--introduced",
+        "1.2",
+        "--last-legacy-writer",
+        "1.1",
+        "--reason",
+        "Older clients use \"name\"",
+        "--window",
+        "3",
+    ];
+    expect_success(goldfish(root, &external));
+    let declarations = fs::read_to_string(&path).unwrap();
+    expect_failure(goldfish(root, &external), "duplicate change ID");
+    assert_eq!(fs::read_to_string(&path).unwrap(), declarations);
+    fs::write(
+        root.join("fallback.py"),
+        "# goldfish:compat workflow-step\n# goldfish:compat old-client\n",
+    )
+    .unwrap();
+    let report = |target, filtered| {
+        let mut args = vec!["status", "--json", "--target", target];
+        if filtered {
+            args.push("--review-only");
+        }
+        serde_json::from_str::<serde_json::Value>(&expect_success(goldfish(root, &args))).unwrap()
+    };
+    for (target, history) in [("1.2", r#"["1.1"]"#), ("1.3", r#"["1.1", "1.2"]"#)] {
+        fs::write(&path, declarations.replacen(r#"["1.1"]"#, history, 1)).unwrap();
+        assert_eq!(report(target, true)["changes"], serde_json::json!([]));
+        assert_eq!(
+            report(target, false)["changes"][0]["requiring_sources"],
+            serde_json::json!(["1.1.0"])
+        );
+    }
+    fs::write(
+        &path,
+        declarations.replacen(r#"["1.1"]"#, r#"["1.1", "1.2", "1.3"]"#, 1),
+    )
+    .unwrap();
+    let queue = report("1.4", true);
+    let changes = queue["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0]["locations"],
+        serde_json::json!(["fallback.py:1"])
+    );
+    assert_eq!(changes[0]["window"], 2);
+    assert_eq!(report("1.4", false)["changes"][1]["state"], "required");
+    fs::write(
+        &path,
+        declarations.replacen(r#"["1.1"]"#, r#"["1.1", "1.2", "1.3", "1.4"]"#, 1),
+    )
+    .unwrap();
+    let queue = report("1.5", true);
+    assert_eq!(queue["changes"][1]["window"], 3);
+    assert!(
+        queue["changes"][1]["action"]
+            .as_str()
+            .unwrap()
+            .contains("sign-off")
+    );
+}
+
+#[test]
 fn init_does_not_overwrite_existing_policy() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();

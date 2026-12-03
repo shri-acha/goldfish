@@ -1,3 +1,4 @@
+mod add;
 #[cfg(feature = "github-issues")]
 mod github_issues;
 mod repository;
@@ -40,6 +41,8 @@ struct Cli {
 enum Action {
     /// Create a starter goldfish.toml
     Init,
+    /// Register a compatibility change and print its source marker
+    Add(add::Add),
     /// Check source markers and verify introductions and retirements due in this release
     Check {
         #[arg(long)]
@@ -60,6 +63,12 @@ enum Action {
         /// Run trusted project upgrade commands with the current checkout
         #[arg(long)]
         verify: bool,
+        /// Only include unretired changes due for removal review
+        #[arg(long)]
+        review_only: bool,
+        /// Emit a machine-readable release report
+        #[arg(long, conflicts_with = "verify")]
+        json: bool,
     },
     /// Preview or open GitHub issues for fallbacks due for removal review
     #[cfg(feature = "github-issues")]
@@ -87,6 +96,9 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if let Action::Add(args) = cli.command {
+        return args.run(&root);
+    }
     let policy = repository::load(&root)?;
     let target = match &cli.command {
         Action::Check { target, .. }
@@ -105,7 +117,7 @@ fn run(cli: Cli) -> Result<()> {
             );
             target
         }
-        Action::Init => unreachable!(),
+        Action::Init | Action::Add(_) => unreachable!(),
     };
     policy.validate_target(target)?;
     ensure!(
@@ -129,10 +141,15 @@ fn run(cli: Cli) -> Result<()> {
             repository::check(&policy, &repository::scan(&root)?, target)?;
             verify::run(&root, &policy, target)?;
         }
-        Action::Status { verify, .. } => status(&root, &policy, target, *verify)?,
+        Action::Status {
+            verify,
+            review_only,
+            json,
+            ..
+        } => status(&root, &policy, target, *verify, *review_only, *json)?,
         #[cfg(feature = "github-issues")]
         Action::Issues { publish, .. } => github_issues::run(&root, &policy, target, *publish)?,
-        Action::Init => unreachable!(),
+        Action::Init | Action::Add(_) => unreachable!(),
     }
     Ok(())
 }
@@ -142,52 +159,105 @@ fn status(
     policy: &goldfish::policy::Policy,
     target: &Release,
     verify: bool,
+    review_only: bool,
+    json: bool,
 ) -> Result<()> {
     let sources = policy
         .sources(target)
         .map(ToString::to_string)
         .collect::<Vec<_>>();
-    println!(
-        "Target {target}; default direct upgrade sources: {}",
-        if sources.is_empty() {
-            "none".into()
-        } else {
-            sources.join(", ")
-        }
-    );
+    if !json {
+        println!(
+            "Target {target}; default direct upgrade sources: {}",
+            if sources.is_empty() {
+                "none".into()
+            } else {
+                sources.join(", ")
+            }
+        );
+    }
+    let markers = if verify || policy.active_changes(target).next().is_some() {
+        repository::scan(root)?
+    } else {
+        repository::Markers::new()
+    };
     if verify {
-        repository::check(policy, &repository::scan(root)?, target)?;
+        repository::check(policy, &markers, target)?;
         verify::run(root, policy, target)?;
     }
+    let mut entries = Vec::new();
     for change in policy.active_changes(target) {
+        let due = policy.due_for_review(change, target);
+        if review_only && !due {
+            continue;
+        }
         let id = &change.id;
         let requiring = policy
             .requiring_sources(change, target)
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        match &change.retired {
-            Some(retired) if retired < target => println!("{id}: retired in {retired}"),
-            Some(retired) if retired == target && change.kind == ChangeKind::ExternalConsumer => {
-                println!("{id}: retirement declared with external-consumer evidence")
-            }
-            Some(retired) if retired == target && verify => {
-                println!("{id}: retirement verified on supported fixtures")
-            }
-            Some(retired) if retired == target => {
-                println!("{id}: retirement declared; missing verification in this run")
-            }
-            _ if change.kind == ChangeKind::ExternalConsumer => {
-                println!("{id}: external-consumer retirement requires maintainer sign-off")
-            }
-            _ if !requiring.is_empty() => println!("{id}: required for {}", requiring.join(", ")),
-            _ => println!(
-                "{id}: eligible by release window; verify a checkout with the fallback removed"
+        let (state, action) = match &change.retired {
+            Some(retired) if retired < target => ("retired", format!("retired in {retired}")),
+            Some(retired) if retired == target && change.kind == ChangeKind::ExternalConsumer => (
+                "retirement-declared",
+                "retirement declared with external-consumer evidence".into(),
             ),
+            Some(retired) if retired == target && verify => (
+                "retirement-verified",
+                "retirement verified on supported fixtures".into(),
+            ),
+            Some(retired) if retired == target => (
+                "retirement-declared",
+                "retirement declared; missing verification in this run".into(),
+            ),
+            _ if !requiring.is_empty() => {
+                ("required", format!("required for {}", requiring.join(", ")))
+            }
+            _ if change.kind == ChangeKind::ExternalConsumer => (
+                "review",
+                "external-consumer retirement requires maintainer sign-off".into(),
+            ),
+            _ => (
+                "review",
+                "eligible by release window; verify a checkout with the fallback removed".into(),
+            ),
+        };
+        let locations: Vec<_> = markers
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|m| &m.location)
+            .collect();
+        if json {
+            entries.push(
+                serde_json::json!({"id": id, "kind": change.kind, "state": state,
+                "window": policy.window_for(change), "requiring_sources": requiring,
+                "locations": locations, "action": action, "reason": change.reason}),
+            );
+        } else {
+            println!(
+                "{id}: {action}\n  Window: {}\n  {}",
+                policy.window_for(change),
+                change.reason
+            );
+            for location in locations {
+                println!("  {location}");
+            }
         }
-        if let Some(window) = change.window {
-            println!("  Window override: {window}");
-        }
-        println!("  {}", change.reason);
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"target": target, "sources": sources, "changes": entries})
+            )?
+        );
+    } else if review_only
+        && !policy
+            .active_changes(target)
+            .any(|c| policy.due_for_review(c, target))
+    {
+        println!("No fallbacks are due for removal review at {target}.");
     }
     Ok(())
 }

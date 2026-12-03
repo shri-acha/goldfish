@@ -3,9 +3,16 @@ use std::{collections::BTreeMap, fmt, str::FromStr};
 use anyhow::{Context, Result, ensure};
 use semver::Version;
 use serde::{Deserialize, Deserializer};
+use serde::{Serialize, Serializer};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Release(Version);
+
+impl Serialize for Release {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
 
 impl FromStr for Release {
     type Err = anyhow::Error;
@@ -60,14 +67,14 @@ pub struct CompatPolicy {
     pub require_eager_migration: bool,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, clap::ValueEnum, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ChangeKind {
     PersistedData,
     ExternalConsumer,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
     pub id: String,
@@ -349,6 +356,12 @@ impl Policy {
         self.changes
             .iter()
             .filter(move |change| &change.introduced <= target)
+    }
+
+    pub fn due_for_review(&self, change: &Change, target: &Release) -> bool {
+        &change.introduced <= target
+            && change.retired.is_none()
+            && self.requiring_sources(change, target).next().is_none()
     }
 
     pub fn data_changes<'a>(&'a self, target: &'a Release) -> impl Iterator<Item = &'a Change> {
