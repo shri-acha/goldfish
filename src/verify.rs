@@ -1,10 +1,11 @@
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use goldfish::policy::{Policy, Release, Verification};
 
 use crate::repository::git;
@@ -69,7 +70,7 @@ pub fn run(root: &Path, policy: &Policy, target: &Release) -> Result<()> {
     );
 
     for source in supported.iter().chain(&excluded) {
-        let fixture = Fixture::prepare(root, verification, source, target)?;
+        let mut fixture = Fixture::prepare(root, verification, source, target)?;
         for (change, witness) in changes.iter().zip(&witnesses) {
             if witness == source {
                 fixture.checked(
@@ -82,26 +83,32 @@ pub fn run(root: &Path, policy: &Policy, target: &Release) -> Result<()> {
         if excluded.contains(source) {
             let rejection = verification.rejection.as_ref().unwrap();
             let before = fixture.checked("snapshot before rejection", &rejection.snapshot)?;
-            let output = fixture.execute("reject unsupported upgrade", &verification.upgrade)?;
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            ensure!(
-                output.status.code() == Some(i32::from(rejection.exit_code))
-                    && stderr.lines().any(|line| line == rejection.diagnostic),
-                "{source} -> {target}: expected unsupported upgrade to exit with {} and report {:?} on stderr, got {}:\n{stderr}",
-                rejection.exit_code,
-                rejection.diagnostic,
-                output.status
-            );
-            let after = fixture.checked("snapshot after rejection", &rejection.snapshot)?;
-            ensure!(
-                before == after,
-                "{source} -> {target}: rejected upgrade changed stored data"
-            );
+            fixture.check_hook("reject unsupported upgrade", &verification.upgrade, |output| {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                ensure!(
+                    output.status.code() == Some(i32::from(rejection.exit_code))
+                        && stderr.lines().any(|line| line == rejection.diagnostic),
+                    "expected unsupported upgrade to exit with {} and report {:?} on stderr, got {}:\n{stderr}",
+                    rejection.exit_code,
+                    rejection.diagnostic,
+                    output.status
+                );
+                Ok(())
+            })?;
+            let hook = "snapshot after rejection";
+            let after = fixture.checked(hook, &rejection.snapshot)?;
+            if before != after {
+                return Err(fixture.retain_failure(
+                    hook,
+                    &rejection.snapshot,
+                    anyhow!("rejected upgrade changed stored data"),
+                ));
+            }
             println!("Verified rejection of {source} -> {target} (stored data unchanged)");
             continue;
         }
 
-        let assertions = || -> Result<()> {
+        let assertions = |fixture: &mut Fixture<'_>| -> Result<()> {
             for change in &changes {
                 fixture.checked(
                     &format!("assert {}", change.id),
@@ -111,15 +118,19 @@ pub fn run(root: &Path, policy: &Policy, target: &Release) -> Result<()> {
             Ok(())
         };
         fixture.checked("upgrade", &verification.upgrade)?;
-        assertions()?;
+        assertions(&mut fixture)?;
         let first = fixture.checked("snapshot after upgrade", &verification.snapshot)?;
         fixture.checked("retry upgrade", &verification.upgrade)?;
-        assertions()?;
-        let second = fixture.checked("snapshot after retry", &verification.snapshot)?;
-        ensure!(
-            first == second,
-            "{source} -> {target}: snapshot changed after retrying upgrade"
-        );
+        assertions(&mut fixture)?;
+        let hook = "snapshot after retry";
+        let second = fixture.checked(hook, &verification.snapshot)?;
+        if first != second {
+            return Err(fixture.retain_failure(
+                hook,
+                &verification.snapshot,
+                anyhow!("snapshot changed after retrying upgrade"),
+            ));
+        }
         println!("Verified {source} -> {target} (including retry)");
     }
     Ok(())
@@ -129,6 +140,7 @@ struct Fixture<'a> {
     root: &'a Path,
     source: &'a Release,
     target: &'a Release,
+    commit: String,
     work: tempfile::TempDir,
     checkout: PathBuf,
 }
@@ -140,7 +152,11 @@ impl<'a> Fixture<'a> {
         source: &'a Release,
         target: &'a Release,
     ) -> Result<Self> {
-        let work = tempfile::tempdir().context("create isolated upgrade fixture directory")?;
+        let tmp = std::env::temp_dir()
+            .canonicalize()
+            .context("resolve temporary directory")?;
+        let work =
+            tempfile::tempdir_in(tmp).context("create isolated upgrade fixture directory")?;
         let checkout = work.path().join("source");
         let tag = format!("refs/tags/v{source}");
         let commit = git(
@@ -167,10 +183,11 @@ impl<'a> Fixture<'a> {
             ],
         )?;
         git(&checkout, &["checkout", "--quiet", "--detach", commit])?;
-        let fixture = Self {
+        let mut fixture = Self {
             root,
             source,
             target,
+            commit: commit.into(),
             work,
             checkout,
         };
@@ -180,34 +197,88 @@ impl<'a> Fixture<'a> {
         Ok(fixture)
     }
 
-    fn execute(&self, name: &str, argv: &[String]) -> Result<Output> {
-        Command::new(&argv[0])
+    fn command(&self, argv: &[String]) -> Command {
+        let mut command = Command::new(&argv[0]);
+        command
             .args(&argv[1..])
             .current_dir(self.root)
             .env("GOLDFISH_SOURCE", self.source.to_string())
             .env("GOLDFISH_TARGET", self.target.to_string())
             .env("GOLDFISH_SOURCE_DIR", &self.checkout)
-            .env("GOLDFISH_WORK_DIR", self.work.path().join("data"))
-            .output()
-            .with_context(|| {
-                format!(
-                    "{} -> {}, {name}: run {}",
-                    self.source, self.target, argv[0]
-                )
-            })
+            .env("GOLDFISH_WORK_DIR", self.work.path().join("data"));
+        command
     }
 
-    fn checked(&self, name: &str, argv: &[String]) -> Result<Vec<u8>> {
-        let output = self.execute(name, argv)?;
-        ensure!(
-            output.status.success(),
-            "{} -> {}, {name}: {}\n{}{}",
+    fn check_hook<T>(
+        &mut self,
+        name: &str,
+        argv: &[String],
+        check: impl FnOnce(Output) -> Result<T>,
+    ) -> Result<T> {
+        self.command(argv)
+            .output()
+            .with_context(|| format!("run {}", argv[0]))
+            .and_then(check)
+            .map_err(|error| self.retain_failure(name, argv, error))
+    }
+
+    fn checked(&mut self, name: &str, argv: &[String]) -> Result<Vec<u8>> {
+        self.check_hook(name, argv, |output| {
+            ensure!(
+                output.status.success(),
+                "{}\n{}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(output.stdout)
+        })
+    }
+
+    fn retain_failure(
+        &mut self,
+        name: &str,
+        argv: &[String],
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        self.work.disable_cleanup(true);
+        let command = self.command(argv);
+        let mut replay = format!("(cd {} && export", bash_quote(self.root.as_os_str()));
+        for (key, value) in command.get_envs() {
+            replay.push_str(&format!(
+                " {}={}",
+                key.to_string_lossy(),
+                bash_quote(value.unwrap())
+            ));
+        }
+        replay.push_str(" && exec --");
+        for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
+            replay.push(' ');
+            replay.push_str(&bash_quote(arg));
+        }
+        replay.push(')');
+        anyhow!(
+            "{} -> {}, {name} failed (source commit {}): {error:#}\nRetained fixture: {}\nReplay in Bash:\n{replay}",
             self.source,
             self.target,
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(output.stdout)
+            self.commit,
+            self.work.path().display(),
+        )
     }
+}
+
+fn bash_quote(value: &OsStr) -> String {
+    if let Some(text) = value
+        .to_str()
+        .filter(|text| !text.chars().any(char::is_control))
+    {
+        return format!("'{}'", text.replace('\'', "'\\''"));
+    }
+    // Keep even arguments with control characters or non-UTF-8 paths on one shell line.
+    let escaped: String = value
+        .as_encoded_bytes()
+        .iter()
+        .map(|byte| format!("\\x{byte:02x}"))
+        .collect();
+    format!("$'{escaped}'")
 }

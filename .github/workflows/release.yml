@@ -4,7 +4,11 @@ on:
   pull_request:
   push:
     branches: [master]
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+      - '[0-9]+.[0-9]+.[0-9]+-*'
 
 permissions:
   contents: read
@@ -24,7 +28,10 @@ jobs:
         if: github.ref_type == 'tag'
         run: |
           target=$(target/release/goldfish --version | cut -d ' ' -f 2)
-          test "$GITHUB_REF_NAME" = "v$target"
+          if [[ "${GITHUB_REF_NAME#v}" != "$target" ]]; then
+            printf 'Release tag %s does not match package version %s\n' "$GITHUB_REF_NAME" "$target" >&2
+            exit 1
+          fi
           archive="goldfish-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz"
           tar -C target/release -czf "$archive" goldfish
           sha256sum "$archive" > "$archive.sha256"
@@ -58,5 +65,9 @@ jobs:
           archive="goldfish-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz"
           sha256sum -c "$archive.sha256"
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" "$archive" "$archive.sha256" --verify-tag --generate-notes
+            release_flags=(--verify-tag --generate-notes)
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              release_flags+=(--prerelease)
+            fi
+            gh release create "$GITHUB_REF_NAME" "$archive" "$archive.sha256" "${release_flags[@]}"
           fi

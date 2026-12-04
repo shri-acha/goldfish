@@ -95,7 +95,13 @@ fn tag_writers(root: &Path) {
 }
 
 fn goldfish(root: &Path, args: &[&str]) -> Output {
+    let fixtures = tempfile::tempdir().unwrap();
+    goldfish_with_fixtures(root, fixtures.path(), args)
+}
+
+fn goldfish_with_fixtures(root: &Path, fixtures: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_goldfish"))
+        .env("TMPDIR", fixtures)
         .arg("--root")
         .arg(root)
         .args(args)
@@ -229,6 +235,73 @@ fn verifies_introduction_skipped_upgrades_and_retirement() {
         goldfish(root, &check_retirement),
         "missing source tag v1.1.0",
     );
+}
+
+#[test]
+fn replays_only_the_failed_assertion_on_the_retained_fixture() {
+    let test = tempfile::tempdir().unwrap();
+    let root = test.path().join("project's checkout");
+    let fixtures = test.path().join("replay fixtures");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&fixtures).unwrap();
+    git(&root, &["init", "-q"]);
+    tag_writers(&root);
+    let source_commit = expect_success(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["rev-parse", "v1.1.0"])
+            .output()
+            .unwrap(),
+    );
+    fs::write(
+        root.join("workflows.sh"),
+        include_str!("fixtures/workflows.sh"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("fallback.rs"),
+        "// goldfish:compat workflow-step\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("API's check.sh"),
+        r#"set -eu
+test "$1" = 'argument with spaces'
+test "$(git -C "$GOLDFISH_SOURCE_DIR" rev-parse HEAD)" = "$(git rev-parse v1.1.0)"
+test "$GOLDFISH_SOURCE:$GOLDFISH_TARGET" = 1.1.0:1.2.0
+test "$(cat "$GOLDFISH_WORK_DIR/workflow")" = "$(printf '%s\n' notify dispatch)"
+test -f python-environment || { echo 'missing baseline Python environment' >&2; exit 1; }
+echo 'API check passed'
+"#,
+    )
+    .unwrap();
+    let change = CHANGE.replace(
+        r#"["sh", "workflows.sh", "assert"]"#,
+        r#"["sh", "API's check.sh", "argument with spaces"]"#,
+    );
+    write_policy(&root, r#"["1.1"]"#, &change, "");
+    let args = ["verify", "--target", "1.2"];
+    let output = goldfish_with_fixtures(&root, &fixtures, &args);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains(&format!(
+            "1.1.0 -> 1.2.0, assert workflow-step failed (source commit {})",
+            source_commit.trim()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("missing baseline Python environment"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_dir(&fixtures).unwrap().count(), 1);
+
+    let replay = stderr.split_once("Replay in Bash:\n").unwrap().1.trim_end();
+    fs::remove_file(root.join("workflows.sh")).unwrap();
+    fs::write(root.join("python-environment"), "").unwrap();
+    let output = Command::new("bash").arg("-c").arg(replay).output().unwrap();
+    assert_eq!(expect_success(output), "API check passed\n");
 }
 
 #[test]

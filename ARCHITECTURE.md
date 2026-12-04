@@ -71,6 +71,8 @@ Goldfish prints the commit behind each source tag. `prepare` should run that che
 
 **Excluded sources:** Goldfish tests the newest excluded shipped release and any additional excluded sources used to show that legacy data exists. When there is an excluded source to test, `[verification.rejection]` is required. The same `upgrade` command must return the configured nonzero exit code and emit the configured line on stderr. The rejection snapshot must capture all persisted state without hiding changes; its output must match before and after the attempt.
 
+When a verification hook fails, Goldfish prints the source commit, target, failed hook, retained fixture path, and a Bash command to run that hook alone. The command uses the original repository root and the retained source checkout and data, so you can fix a missing dependency and retry an assertion without rerunning restore or upgrade. Replay uses the data as it was left by the failed run. It runs the hook directly; Goldfish's comparisons between snapshots are performed only during full verification. Successful fixtures are cleaned up automatically; delete retained fixtures when you finish debugging.
+
 Once a later release ships, the retired entry's assertions can be removed while the declaration stays. Test results apply to the fixtures and versions exercised; they don't demonstrate that production users have upgraded. See [`tests/lifecycle.rs`](tests/lifecycle.rs) and [`tests/fixtures/workflows.sh`](tests/fixtures/workflows.sh) for a runnable example (`cargo test --locked --all-features`).
 
 ## CI and GitHub review issues
@@ -86,4 +88,6 @@ repository = "owner/repo"
 
 `goldfish issues` previews candidates for the latest release listed in `releases`. Run `goldfish issues --target 1.4 --publish` to open missing issues with `gh`. It shows marked code and the checks reviewers should use. An existing issue for the same change ID, even if closed, prevents duplicates.
 
-Run publishing from a trusted GitHub Actions job triggered after a release is published and listed in `goldfish.toml`. If the list is updated in a later commit, use that checkout instead. For same-repository publishing, give the job `contents: read` and `issues: write`, set `GH_TOKEN`, and use one concurrency group so two jobs can't open the same issue at once. Goldfish's own branch pushes run CI; only stable `vMAJOR.MINOR.PATCH` tags trigger release publishing.
+Run publishing from a trusted GitHub Actions job triggered after a release is published and listed in `goldfish.toml`. If the list is updated in a later commit, use that checkout instead. For same-repository publishing, give the job `contents: read` and `issues: write`, set `GH_TOKEN`, and use one concurrency group so two jobs can't open the same issue at once.
+
+Goldfish's own branch pushes run CI. Release tags must match the Cargo package version, with an optional `v` prefix. For example, `v1.2.3` publishes a stable release, while `v1.2.3-rc.1` and `1.2.3-alpha.1` publish GitHub prereleases.
