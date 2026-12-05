@@ -4,7 +4,7 @@ Goldfish helps you remove temporary compatibility code without dropping support 
 
 ## Try it
 
-Build Goldfish from this checkout with `cargo install --path . --locked`. Try the example below in a separate Git repository.
+With Nix flakes enabled, install Goldfish from this checkout with `nix profile install .`, or run `nix run . -- --help` to try it without installing. Try the example below in a separate Git repository.
 
 ### Mark it
 
@@ -75,7 +75,13 @@ Run `goldfish status --target 1.4 --review-only` to see which changes need revie
 
 1. **Set up once.** Run `goldfish init` in your repository. List your published releases and set how many earlier releases you support for direct upgrades. In PR CI, run `goldfish check --target <planned-version> --base <base-commit>` once the base commit contains `goldfish.toml`. The target is the version the PR is meant to ship in.
 2. **When you add compatibility code, declare it and mark it.** Add a `[[change]]` entry with the last release that used the old format or interface. Use the same ID in the code comment. If the change affects saved data, configure upgrade tests that show the old data exists before the upgrade and is migrated before the app reads it. Run `goldfish verify --target <planned-version>` to test the upgrade paths locally.
-3. **After each release, update the list and review what can go.** Add the shipped version to `releases` and run `goldfish status --target <version>`. For GitHub reminders, build with `--features github-issues` and use `goldfish issues` to preview or `goldfish issues --publish` to open them from a trusted release job.
+3. **After each release, update the list and review what can go.** Add the shipped version to `releases` and run `goldfish status --target <version>`. The Nix package includes `goldfish issues` to preview GitHub reminders or `goldfish issues --publish` to open them from a trusted release job.
 4. **Remove the compatibility code in a PR.** Remove the code and its marker, but keep the `[[change]]` entry and set `retired` to the planned version. For saved data, `check` runs the upgrade tests with the code removed; keep the existing migration. For an old client interface, record the maintainer's approval link in `retirement_evidence`. Make changes to windows or verification settings in a separate PR.
 
 See [Architecture and setup](ARCHITECTURE.md) for release windows, upgrade tests, retirement rules, and GitHub issue setup.
+
+## Develop Goldfish
+
+Run `nix develop` for the pinned Rust toolchain, Git, GitHub CLI, and Python environment for Piranha. Use `nix flake check` to run the same default-feature, all-feature, and Piranha tests as CI. `nix build` builds the CLI with its runtime dependencies; on Linux, `nix build .#release` builds the standalone binary used in release archives.
+
+`flake.lock` pins Nixpkgs, the Python wheels are pinned in `flake.nix`, and `Cargo.lock` pins Rust crates. Use `nix flake update` to refresh Nixpkgs and `nix develop -c cargo update` to update Rust crate versions.

@@ -21,25 +21,19 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: cargo +stable test --locked
-      - run: cargo +stable test --locked --all-features
-      - run: cargo +stable build --locked --release --features github-issues
-      - name: Exercise Piranha removal and draft PR retries
-        run: |
-          python3.12 -m venv "$RUNNER_TEMP/piranha"
-          source "$RUNNER_TEMP/piranha/bin/activate"
-          pip install polyglot-piranha==0.4.9 tomlkit==0.15.3
-          sh tests/removal_prs.sh "$PWD/target/release/goldfish"
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - run: nix flake check --no-update-lock-file
+      - run: nix build .#release --no-update-lock-file
       - name: Package Linux x86-64 binary
         if: github.ref_type == 'tag'
         run: |
-          target=$(target/release/goldfish --version | cut -d ' ' -f 2)
+          target=$(result/bin/goldfish --version | cut -d ' ' -f 2)
           if [[ "${GITHUB_REF_NAME#v}" != "$target" ]]; then
             printf 'Release tag %s does not match package version %s\n' "$GITHUB_REF_NAME" "$target" >&2
             exit 1
           fi
           archive="goldfish-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz"
-          tar -C target/release -czf "$archive" goldfish
+          tar -C result/bin -czf "$archive" goldfish
           sha256sum "$archive" > "$archive.sha256"
       - uses: actions/upload-artifact@v6
         if: github.ref_type == 'tag'
@@ -61,12 +55,14 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v6
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
       - uses: actions/download-artifact@v7
         with:
           name: release-assets
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: nix shell --inputs-from . --no-update-lock-file nixpkgs#gh -c bash --noprofile --norc -eo pipefail {0}
         run: |
           archive="goldfish-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz"
           sha256sum -c "$archive.sha256"

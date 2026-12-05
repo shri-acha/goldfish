@@ -73,13 +73,13 @@ Goldfish prints the commit behind each source tag. `prepare` should run that che
 
 When a verification hook fails, Goldfish prints the source commit, target, failed hook, retained fixture path, and a Bash command to run that hook alone. The command uses the original repository root and the retained source checkout and data, so you can fix a missing dependency and retry an assertion without rerunning restore or upgrade. Replay uses the data as it was left by the failed run. It runs the hook directly; Goldfish's comparisons between snapshots are performed only during full verification. Successful fixtures are cleaned up automatically; delete retained fixtures when you finish debugging.
 
-Once a later release ships, the retired entry's assertions can be removed while the declaration stays. Test results apply to the fixtures and versions exercised; they don't demonstrate that production users have upgraded. See [`tests/lifecycle.rs`](tests/lifecycle.rs) and [`tests/fixtures/workflows.sh`](tests/fixtures/workflows.sh) for a runnable example (`cargo test --locked --all-features`).
+Once a later release ships, the retired entry's assertions can be removed while the declaration stays. Test results apply to the fixtures and versions exercised; they don't demonstrate that production users have upgraded. See [`tests/lifecycle.rs`](tests/lifecycle.rs) and [`tests/fixtures/workflows.sh`](tests/fixtures/workflows.sh) for a runnable example (`nix flake check`).
 
 ## CI and GitHub review issues
 
 ### Automatic removal PRs
 
-`goldfish removal-prs --target 1.4` prints a verified patch per eligible change from committed `HEAD`. It uses [Uber's Polyglot Piranha](https://github.com/uber/piranha) Python library internally. For this command, use a Python 3.12 virtual environment on `PATH` with `pip install polyglot-piranha==0.4.9 tomlkit==0.15.3`. Other commands do not need Python packages.
+`goldfish removal-prs --target 1.4` prints a verified patch per eligible change from committed `HEAD`. It uses [Uber's Polyglot Piranha](https://github.com/uber/piranha) Python library internally. The Nix package and dev shell supply Python 3.12, `polyglot-piranha`, and `tomlkit`. When using the standalone release binary for this command, run it in the dev shell or provide those Python dependencies on `PATH`.
 
 Opt a change in by committing `.goldfish/piranha/<change-id>.toml`. For example, to delete a marked Python branch that returns `older()` when `legacy()` is true:
 
@@ -104,7 +104,7 @@ Set the target to the planned retirement release. Configure authenticated Git pu
 
 Run `check --base` in PR CI using the planned version. Fetch the release tags for fixture generation and run project verification without secrets or persisted Git credentials.
 
-To enable issue reminders, build with `cargo install --path . --locked --features github-issues` and configure the destination:
+The Nix package and release binary include issue reminders. To enable them, configure the destination:
 
 ```toml
 [github_issues]
