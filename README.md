@@ -4,25 +4,27 @@ Goldfish helps you remove temporary compatibility code without dropping support 
 
 ## Try it
 
-Build Goldfish from this checkout with `cargo install --path . --locked`. Run the example below in a Git repository.
+Build Goldfish from this checkout with `cargo install --path . --locked`. Try the example below in a separate Git repository.
 
-Say version `1.1` was the last client to send `name`. In `1.2`, clients send `display_name`, but the server still accepts the old field:
+### Mark it
+
+Version `1.1` was the last client to send the old `name` field. In `1.2`, the server keeps a fallback for those requests. Add the comment right above the fallback. To try the Goldfish check, save this excerpt as `app.py`:
 
 > ```python
-> def display_name(request):
->     if "display_name" in request:
->         return request["display_name"]
->     # goldfish:compat old-name-field
->     return request["name"]
+> # goldfish:compat old-name-field
+> if legacy_payload:
+>     return handle_v1(req)
 > ```
 
-Save that code as `app.py` and put this in `goldfish.toml`:
+### Declare it
+
+Record the same ID in `goldfish.toml`. Use a window of two minor releases:
 
 ```toml
 releases = ["1.1"]
 
 [upgrade]
-window = 1
+window = 2
 release_unit = "minor"
 allow_skipped_releases = true
 
@@ -35,41 +37,39 @@ id = "old-name-field"
 kind = "external-consumer"
 introduced = "1.2"
 last_legacy_writer = "1.1"
-reason = "Version 1.1 clients send name instead of display_name."
+reason = "Version 1.1 clients still send the old name field."
 ```
+
+### Check it and retire it
 
 ```sh
 goldfish check --target 1.2
 ```
 
-The check passes with the marker present. Delete the marker and run it again: Goldfish reports `old-name-field: missing marker`.
+The check passes with the marker present. Delete the marker and run it again: Goldfish reports `old-name-field: missing marker`. Restore the marker before continuing.
+
+Keep the fallback in `1.3`. Once `1.2` and `1.3` have shipped, update `releases` to `["1.1", "1.2", "1.3"]`. For target `1.4`, the two-release window covers `1.2` and `1.3`, so `1.1` is out of the window:
+
+```sh
+goldfish status --target 1.4 --review-only
+```
+
+Goldfish lists `old-name-field` for review. Once a maintainer signs off, remove the fallback and its marker, and add these fields to the existing `[[change]]` entry. Replace the example URL with the actual sign-off link:
+
+```toml
+retired = "1.4"
+retirement_evidence = "https://github.com/owner/repo/pull/88"
+```
+
+Check the retirement:
+
+```sh
+goldfish check --target 1.4
+```
 
 ## Day-to-day workflow
 
-```mermaid
-flowchart TD
-    start["1.1: last release that needs both fallbacks"] --> add["1.2: register and mark both changes"]
-    add --> a["Old saved format: default window of 2 releases"]
-    add --> b["Old client field: override window of 3 releases"]
-    a --> a13["1.3: keep saved-format fallback"]
-    b --> b13["1.3: keep client fallback"]
-    a13 --> a14["1.4: review saved-format fallback"]
-    b13 --> b14["1.4: keep client fallback"]
-    a14 --> test["Test upgrades with fallback removed before retirement"]
-    b14 --> b15["1.5: review client fallback"]
-    b15 --> approval["Record maintainer sign-off before retirement"]
-```
-
-The two windows run concurrently. With consecutive minor releases and skipped upgrades allowed, `1.1` leaves the default window at `1.4` and the longer window at `1.5`. Each change enters the review queue independently and stays there until retirement is recorded.
-
-Use `goldfish add` to register a change without editing the declaration by hand:
-
-```sh
-goldfish add old-client-field --kind external-consumer --introduced 1.2 \
-  --last-legacy-writer 1.1 --reason 'Older clients still send this field' --window 3
-```
-
-Omit `--window` to inherit the project default. For persisted data with eager migration enabled, configure the real upgrade commands and both per-change assertions first, then pass the application’s migration ID with `--migration`. Goldfish validates the completed declaration before writing it and prints the marker to place above the fallback.
+Use `goldfish add` to register a change and print its marker. Omit `--window` to inherit the project default. For persisted data with eager migration enabled, configure the upgrade commands and both per-change assertions first, then pass the application’s migration ID with `--migration`.
 
 Run `goldfish status --target 1.4 --review-only` to see which changes need review and where they are marked. Add `--json` for CI; an empty queue is reported as `"changes": []`. Use `--verify` separately to run the project’s upgrade commands.
 
