@@ -39,6 +39,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Preview verified Piranha removal patches, or open draft PRs on origin
+    RemovalPrs {
+        #[arg(long)]
+        target: Release,
+        /// Publish from the current checkout of this origin branch
+        #[arg(long, requires = "publish")]
+        base_branch: Option<String>,
+        #[arg(long, requires = "base_branch")]
+        publish: bool,
+    },
     /// Create a starter goldfish.toml
     Init,
     /// Register a compatibility change and print its source marker
@@ -99,6 +109,30 @@ fn run(cli: Cli) -> Result<()> {
     if let Action::Add(args) = cli.command {
         return args.run(&root);
     }
+    if let Action::RemovalPrs {
+        target,
+        base_branch,
+        ..
+    } = cli.command
+    {
+        let mut engine = std::process::Command::new("python3");
+        engine
+            .current_dir(root)
+            .args(["-I", "-c", include_str!("removal_prs.py")])
+            .arg(std::env::current_exe()?)
+            .arg(target.to_string());
+        if let Some(base) = base_branch {
+            engine.arg(base);
+        }
+        ensure!(
+            engine
+                .status()
+                .context("run the Piranha removal engine with python3")?
+                .success(),
+            "removal PR generation failed"
+        );
+        return Ok(());
+    }
     let policy = repository::load(&root)?;
     let target = match &cli.command {
         Action::Check { target, .. }
@@ -117,7 +151,7 @@ fn run(cli: Cli) -> Result<()> {
             );
             target
         }
-        Action::Init | Action::Add(_) => unreachable!(),
+        Action::Init | Action::Add(_) | Action::RemovalPrs { .. } => unreachable!(),
     };
     policy.validate_target(target)?;
     ensure!(
@@ -149,7 +183,7 @@ fn run(cli: Cli) -> Result<()> {
         } => status(&root, &policy, target, *verify, *review_only, *json)?,
         #[cfg(feature = "github-issues")]
         Action::Issues { publish, .. } => github_issues::run(&root, &policy, target, *publish)?,
-        Action::Init | Action::Add(_) => unreachable!(),
+        Action::Init | Action::Add(_) | Action::RemovalPrs { .. } => unreachable!(),
     }
     Ok(())
 }

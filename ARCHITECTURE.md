@@ -77,6 +77,31 @@ Once a later release ships, the retired entry's assertions can be removed while 
 
 ## CI and GitHub review issues
 
+### Automatic removal PRs
+
+`goldfish removal-prs --target 1.4` prints a verified patch per eligible change from committed `HEAD`. It uses [Uber's Polyglot Piranha](https://github.com/uber/piranha) Python library internally. For this command, use a Python 3.12 virtual environment on `PATH` with `pip install polyglot-piranha==0.4.9 tomlkit==0.15.3`. Other commands do not need Python packages.
+
+Opt a change in by committing `.goldfish/piranha/<change-id>.toml`. For example, to delete a marked Python branch that returns `older()` when `legacy()` is true:
+
+```toml
+language = "python"
+query = "cs if legacy():\n    return older()"
+replace_node = "*"
+replace = ""
+```
+
+Write one seed rewrite per change. Every marker for that ID must have one matching rewrite starting on the following line, and the rule must not match unmarked sites in those files. Goldfish removes the marker, sets `retired`, and runs `check --base` in a disposable clone with the release tags. Missing recipes are skipped. For external consumers, record the maintainer's HTTPS `retirement_evidence` in the declaration before running; the bot never supplies sign-off. Reviewers should inspect the patch and run the project's normal tests.
+
+To automate publication, run this in the consuming repository's trusted release job after fetching all history and tags and checking out the current tip of its target branch:
+
+```sh
+goldfish removal-prs --target 1.4 --publish --base-branch main
+```
+
+Set the target to the planned retirement release. Configure authenticated Git pushes to `origin` and `gh` access to the same repository (`contents: write`, `pull-requests: write`, and allow Actions to create PRs when using `GITHUB_TOKEN`). Serialize publishers in one concurrency group. Each proposal opens as a draft on `goldfish/retire-<id>`; an existing PR against the same base, including a closed PR, suppresses another. A retry can reuse a pushed branch only if its tree and parent still match the verified proposal. Verification runs repository-provided commands: run this job only on trusted code.
+
+### Issue reminders
+
 Run `check --base` in PR CI using the planned version. Fetch the release tags for fixture generation and run project verification without secrets or persisted Git credentials.
 
 To enable issue reminders, build with `cargo install --path . --locked --features github-issues` and configure the destination:

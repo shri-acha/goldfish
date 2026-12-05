@@ -1,0 +1,76 @@
+#!/bin/sh
+# Run with the Piranha dependencies installed and an absolute Goldfish binary path.
+set -eu
+goldfish=${1:?expected a path to the goldfish binary}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+git init -q -b main "$tmp/project"
+cd "$tmp/project"
+git config user.name test
+git config user.email test@example.com
+cat >goldfish.toml <<'EOF'
+releases = ["1.1", "1.2", "1.3"]
+[upgrade]
+window = 2
+release_unit = "minor"
+allow_skipped_releases = true
+[compat]
+require_marker = true
+require_eager_migration = true
+[[change]]
+id = "old-name"
+kind = "external-consumer"
+introduced = "1.2"
+last_legacy_writer = "1.1"
+reason = "Older clients use the old name."
+retirement_evidence = "https://example.com/sign-off"
+EOF
+mkdir -p .goldfish/piranha
+cat >.goldfish/piranha/old-name.toml <<'EOF'
+language = "python"
+query = "cs if legacy():\n    return older()"
+replace_node = "*"
+replace = ""
+EOF
+cat >app.py <<'EOF'
+def f():
+    # goldfish:compat old-name
+    if legacy():
+        return older()
+    return newer()
+EOF
+git add . && git commit -qm fixture
+"$goldfish" removal-prs --target 1.3 | grep 'No fallbacks'
+"$goldfish" removal-prs --target 1.4 >"$tmp/preview"
+grep '^-    if legacy():' "$tmp/preview"
+grep '^+retired = "1.4.0"' "$tmp/preview"
+test -z "$(git status --porcelain)"
+
+git clone -q --bare . "$tmp/origin"
+git remote add origin "$tmp/origin"
+mkdir "$tmp/bin"
+cat >"$tmp/bin/gh" <<'EOF'
+#!/bin/sh
+case "$1 $2" in
+  'repo view') echo owner/project ;;
+  'pr list') test ! -f "$PR_STUB" || cat "$PR_STUB" ;;
+  'pr create') test -f "$PR_STUB.ready" || exit 1; echo pr-url >"$PR_STUB" ;;
+  *) exit 2 ;;
+esac
+EOF
+chmod +x "$tmp/bin/gh"
+export PATH="$tmp/bin:$PATH" PR_STUB="$tmp/pr"
+publish() { "$goldfish" removal-prs --target 1.4 --publish --base-branch main; }
+if publish; then exit 1; fi
+touch "$PR_STUB.ready"
+publish
+publish | grep pr-url
+git fetch -q origin refs/heads/goldfish/retire-old-name
+test "$(git show FETCH_HEAD:app.py)" = 'def f():
+    return newer()'
+git status --porcelain | grep . && exit 1
+
+sed 's/if legacy():/if unknown():/' app.py >other.py
+mv other.py app.py
+git commit -qam 'Recipe no longer matches'
+if "$goldfish" removal-prs --target 1.4; then exit 1; fi

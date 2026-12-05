@@ -24,6 +24,12 @@ jobs:
       - run: cargo +stable test --locked
       - run: cargo +stable test --locked --all-features
       - run: cargo +stable build --locked --release --features github-issues
+      - name: Exercise Piranha removal and draft PR retries
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/piranha"
+          source "$RUNNER_TEMP/piranha/bin/activate"
+          pip install polyglot-piranha==0.4.9 tomlkit==0.15.3
+          sh tests/removal_prs.sh "$PWD/target/release/goldfish"
       - name: Package Linux x86-64 binary
         if: github.ref_type == 'tag'
         run: |
