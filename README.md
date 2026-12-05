@@ -1,5 +1,7 @@
 # Goldfish
 
+<img src="assets/goldfish-logo.png" alt="Goldfish logo" width="180">
+
 Goldfish helps you remove temporary compatibility code without dropping support too early. Mark the code, record which release still needs it, and let CI check when it can come out.
 
 ## Try it
