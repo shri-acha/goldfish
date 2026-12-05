@@ -273,6 +273,20 @@ pub fn scan(root: &Path) -> Result<Markers> {
     Ok(markers)
 }
 
+pub fn check_retired_marker(id: &str, markers: &Markers) -> Result<()> {
+    if let Some(locations) = markers.get(id) {
+        bail!(
+            "{id}: retired marker still present at {}",
+            locations
+                .iter()
+                .map(|marker| marker.location.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(())
+}
+
 pub fn check(policy: &Policy, markers: &Markers, target: &Release) -> Result<()> {
     for (id, locations) in markers {
         ensure!(
@@ -290,22 +304,11 @@ pub fn check(policy: &Policy, markers: &Markers, target: &Release) -> Result<()>
             .retired
             .as_ref()
             .is_some_and(|release| release <= target);
-        let locations = markers.get(&change.id);
         if retired {
-            ensure!(
-                locations.is_none(),
-                "{}: retired marker still present at {}",
-                change.id,
-                locations
-                    .into_iter()
-                    .flatten()
-                    .map(|marker| marker.location.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+            check_retired_marker(&change.id, markers)?;
         } else if policy.compat.require_marker {
             ensure!(
-                locations.is_some(),
+                markers.contains_key(&change.id),
                 "{}: missing marker; retain compatibility or record retirement",
                 change.id
             );

@@ -60,14 +60,14 @@ Keep the fallback in `1.3`. Run `goldfish release 1.2` and `goldfish release 1.3
 goldfish status --target 1.4 --review-only
 ```
 
-Goldfish lists `old-name-field` for review. Once a maintainer signs off, remove the fallback and its marker, and add these fields to the existing `[[change]]` entry. Replace the example URL with the actual sign-off link:
+Goldfish lists `old-name-field` for review. Once a maintainer signs off, remove the fallback and its marker, then record the retirement. Replace the example URL with the actual sign-off link:
 
-```toml
-retired = "1.4"
-retirement_evidence = "https://github.com/owner/repo/pull/88"
+```sh
+goldfish retire old-name-field --target 1.4 \
+  --evidence https://github.com/owner/repo/pull/88
 ```
 
-Check the retirement:
+This updates the existing `[[change]]` entry in `goldfish.toml`. Omit `--evidence` for persisted data or if the sign-off link is already recorded. Check the retirement:
 
 ```sh
 goldfish check --target 1.4

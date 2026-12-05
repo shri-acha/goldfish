@@ -173,11 +173,13 @@ fn verifies_introduction_skipped_upgrades_and_retirement() {
     fs::remove_file(fallback).unwrap();
     let check_pr = ["check", "--target", "1.3", "--base", "HEAD"];
     expect_failure(goldfish(root, &check_pr), "missing marker");
-    write_policy(root, r#"["1.1", "1.2"]"#, CHANGE, "retired = \"1.3\"\n");
+    let config = root.join("goldfish.toml");
+    let policy = fs::read_to_string(&config).unwrap();
     expect_failure(
-        goldfish(root, &check_pr),
+        goldfish(root, &["retire", "workflow-step", "--target", "1.3"]),
         "a supported source still needs the compatibility code",
     );
+    assert_eq!(fs::read_to_string(&config).unwrap(), policy);
     write_policy(root, r#"["1.1", "1.2"]"#, "", "");
     expect_failure(goldfish(root, &check_pr), "declaration removed");
 
@@ -185,17 +187,15 @@ fn verifies_introduction_skipped_upgrades_and_retirement() {
     write_policy(root, releases, CHANGE, "");
     fs::write(root.join("fallback.rs"), "// goldfish:compat workflow-step\nfn skip(step: &str) -> bool { step == \"check-cameras\" }\n").unwrap();
     commit(root);
-    write_policy(root, releases, CHANGE, "retired = \"1.4\"\n");
-    let check_retirement = ["check", "--target", "1.4", "--base", "HEAD"];
-    expect_failure(
-        goldfish(root, &check_retirement),
-        "retired marker still present",
-    );
+    let retire = ["retire", "workflow-step", "--target", "1.4"];
+    expect_failure(goldfish(root, &retire), "fallback.rs:1");
+    git(root, &["diff", "--exit-code", "--", "goldfish.toml"]);
     fs::remove_file(root.join("fallback.rs")).unwrap();
+    expect_success(goldfish(root, &retire));
+    let check_retirement = ["check", "--target", "1.4", "--base", "HEAD"];
     fs::write(root.join("broken-source-fixture"), "").unwrap();
     expect_failure(goldfish(root, &check_retirement), "1.2.0 -> 1.4.0, prepare");
     fs::remove_file(root.join("broken-source-fixture")).unwrap();
-    let config = root.join("goldfish.toml");
     let retirement = fs::read_to_string(&config).unwrap();
     fs::write(
         &config,
@@ -317,19 +317,56 @@ introduced = "1.2"
 last_legacy_writer = "1.1"
 reason = "Old clients send the retired request format."
 "#;
-    write_policy(root, r#"["1.1", "1.2"]"#, change, "retired = \"1.3\"\n");
-    let args = ["check", "--target", "1.3"];
+    write_policy(root, r#"["1.1", "1.2"]"#, change, "");
+    let mut args = vec!["retire", "old-client", "--target", "1.3"];
     expect_failure(
         goldfish(root, &args),
         "requires a retirement_evidence HTTPS link",
     );
-    write_policy(
-        root,
-        r#"["1.1", "1.2"]"#,
-        change,
-        "retired = \"1.3\"\nretirement_evidence = \"https://example.com/approval\"\n",
-    );
+    args.extend(["--evidence", "https://example.com/approval"]);
     expect_success(goldfish(root, &args));
+    let config = root.join("goldfish.toml");
+    let retirement = fs::read_to_string(&config).unwrap();
+    assert!(expect_success(goldfish(root, &args)).contains("already recorded"));
+    args[5] = "https://example.com/different-approval";
+    expect_failure(
+        goldfish(root, &args),
+        "recorded retirement evidence cannot be changed",
+    );
+    args[3] = "1.4";
+    expect_failure(goldfish(root, &args), "already retired in 1.3.0");
+    assert_eq!(fs::read_to_string(&config).unwrap(), retirement);
+    expect_success(goldfish(root, &["check", "--target", "1.3"]));
+}
+
+#[test]
+fn retire_updates_only_the_selected_inline_declaration() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let config = root.join("goldfish.toml");
+    let policy = format!(
+        r#"releases = ["1.1", "1.2"]
+change = [
+    {{ id = "other", kind = "external-consumer", introduced = "1.2", last_legacy_writer = "1.1", reason = "Other client" }},
+    {{ id = "old-client", kind = "external-consumer", introduced = "1.2", last_legacy_writer = "1.1", reason = "Old client", retirement_evidence = 'https://example.com/approval' }}, # keep this comment
+]
+{BASE}"#
+    );
+    fs::write(&config, &policy).unwrap();
+    expect_failure(
+        goldfish(root, &["retire", "missing", "--target", "1.3"]),
+        "unknown compatibility change: missing",
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), policy);
+    expect_success(goldfish(root, &["retire", "old-client", "--target", "1.3"]));
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        policy.replace(
+            "'https://example.com/approval' }",
+            "'https://example.com/approval' , retired = \"1.3.0\" }"
+        )
+    );
 }
 
 #[test]

@@ -6,7 +6,7 @@ Goldfish reads a repository's compatibility policy, checks the code marked by th
 
 | Component | What it does |
 | --- | --- |
-| [`src/main.rs`](src/main.rs) | Handles CLI commands and selects the target release. `init` writes a starter policy; `status` reports defaults and per-change decisions; `check` checks the policy and markers and runs tests for persisted-data entries introduced or retired in the target; `verify` runs the configured tests explicitly. `status --verify` runs them too. |
+| [`src/main.rs`](src/main.rs) | Handles CLI commands and selects the target release. `init` writes a starter policy; `retire` records a retirement; `status` reports defaults and per-change decisions; `check` checks the policy and markers and runs tests for persisted-data entries introduced or retired in the target; `verify` runs the configured tests explicitly. `status --verify` runs them too. |
 | [`src/policy.rs`](src/policy.rs) | Parses `goldfish.toml`, validates release history and change entries, and calculates upgrade sources and retirement eligibility. |
 | [`src/repository.rs`](src/repository.rs) | Reads the policy from Git, compares it with `--base`, and checks marker comments in the working tree. |
 | [`src/verify.rs`](src/verify.rs) | Prepares fixtures from tagged releases and checks successful upgrades, retries, and rejected upgrades. |
@@ -24,6 +24,8 @@ Commands look for `goldfish.toml` in the current repository. Use `--root <path>`
 ## Tracking and retiring code
 
 Each `[[change]]` records a unique ID, a kind, a reason, the release that introduced the fallback (`introduced`), and the last release that wrote the old format or used the old interface (`last_legacy_writer`). Put `goldfish:compat <id>` on its own comment line immediately above each branch or helper that implements the fallback. Supported comment prefixes are `#`, `//`, and `--`. Goldfish scans tracked files and new files Git doesn't ignore. It can check marked code against the policy; reviewers still need to spot unmarked fallbacks.
+
+After removing a fallback and its markers, run `goldfish retire <id> --target <version>` to update the existing declaration. Supply `--evidence <https-url>` for external-consumer sign-off if it is not already recorded. Run `goldfish check --target <version> --base <base-commit>` to check the removal and run any required verification.
 
 - **`persisted-data`:** The window no longer requires the fallback when none of the entry's upgrade sources are at or before `last_legacy_writer`. Remove the code and markers, keep the entry, and set `retired` to the target release. `check` runs verification on that checkout. Keep existing migrations, and consider whether backups or imports can bring back old data. Goldfish assumes in-place downgrades after eager migration aren't supported; restoring a pre-upgrade backup is a separate recovery path.
 - **`external-consumer`:** The window can prompt review. Retirement requires an HTTPS `retirement_evidence` link to maintainer sign-off, such as approval based on client contract tests or a completed deprecation period. Goldfish checks that the link is present; reviewers assess the evidence. App upgrade tests are not required for this kind of retirement.

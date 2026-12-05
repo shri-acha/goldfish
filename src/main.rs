@@ -4,6 +4,7 @@ mod github_issues;
 mod marker;
 mod release;
 mod repository;
+mod retire;
 mod verify;
 
 use std::{
@@ -55,6 +56,8 @@ enum Action {
     Init,
     /// Register a compatibility change and print its source marker
     Add(add::Add),
+    /// Record the retirement of a compatibility change after removing its fallback
+    Retire(retire::Retire),
     /// Append a published release to goldfish.toml
     Release {
         /// Published stable version (for example, 1.2 or v1.2.0)
@@ -116,6 +119,9 @@ fn run(cli: Cli) -> Result<()> {
     if let Action::Add(args) = cli.command {
         return args.run(&root);
     }
+    if let Action::Retire(args) = cli.command {
+        return args.run(&root);
+    }
     if let Action::Release { version } = cli.command {
         return release::record(&root, &version);
     }
@@ -161,15 +167,13 @@ fn run(cli: Cli) -> Result<()> {
             );
             target
         }
-        Action::Init | Action::Add(_) | Action::Release { .. } | Action::RemovalPrs { .. } => {
-            unreachable!()
-        }
+        Action::Init
+        | Action::Add(_)
+        | Action::Retire(_)
+        | Action::Release { .. }
+        | Action::RemovalPrs { .. } => unreachable!(),
     };
-    policy.validate_target(target)?;
-    ensure!(
-        policy.releases.last().is_none_or(|last| target >= last),
-        "{target} predates the latest published release; use the checkout for that release"
-    );
+    policy.validate_current_target(target)?;
     match &cli.command {
         Action::Check { base, .. } => {
             if let Some(base) = base {
@@ -195,9 +199,11 @@ fn run(cli: Cli) -> Result<()> {
         } => status(&root, &policy, target, *verify, *review_only, *json)?,
         #[cfg(feature = "github-issues")]
         Action::Issues { publish, .. } => github_issues::run(&root, &policy, target, *publish)?,
-        Action::Init | Action::Add(_) | Action::Release { .. } | Action::RemovalPrs { .. } => {
-            unreachable!()
-        }
+        Action::Init
+        | Action::Add(_)
+        | Action::Retire(_)
+        | Action::Release { .. }
+        | Action::RemovalPrs { .. } => unreachable!(),
     }
     Ok(())
 }

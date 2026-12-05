@@ -73,8 +73,7 @@ def propose(root, work, binary, target, base, branch, candidate):
         files[path] = files.get(path, 0) + 1
     for path, count in files.items():
         rewrite(path, rule, change_id, count)
-    change['retired'] = target
-    policy_path.write_text(tomlkit.dumps(policy))
+    subprocess.run([binary, 'retire', change_id, '--target', target], cwd=work, stdout=subprocess.DEVNULL, check=True)
     run(work, 'git', 'add', '-u')
     # Only the staged proposal may be published, even if a fixture hook writes files.
     tree = run(work, 'git', 'write-tree')

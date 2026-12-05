@@ -290,6 +290,15 @@ impl Policy {
         Ok(())
     }
 
+    pub fn validate_current_target(&self, target: &Release) -> Result<()> {
+        self.validate_target(target)?;
+        ensure!(
+            self.releases.last().is_none_or(|last| target >= last),
+            "{target} predates the latest published release; use the checkout for that release"
+        );
+        Ok(())
+    }
+
     pub fn window_for(&self, change: &Change) -> usize {
         change.window.unwrap_or(self.upgrade.window)
     }
