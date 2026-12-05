@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write,
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -51,6 +52,28 @@ pub fn load(root: &Path) -> Result<Policy> {
     let path = root.join(CONFIG);
     let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     Policy::parse(&text)
+}
+
+pub fn edit_policy(
+    root: &Path,
+    edit: impl FnOnce(String) -> Result<Option<String>>,
+) -> Result<bool> {
+    let path = root.join(CONFIG);
+    // The fixed-name temp file serializes edits and is renamed on success.
+    let mut pending = tempfile::Builder::new()
+        .prefix("goldfish.toml.lock")
+        .rand_bytes(0)
+        .tempfile_in(root)
+        .context("create goldfish.toml.lock (another policy edit may be in progress)")?;
+    let metadata = fs::symlink_metadata(&path).context("read goldfish.toml metadata")?;
+    ensure!(metadata.is_file(), "goldfish.toml must be a regular file");
+    let Some(text) = edit(fs::read_to_string(&path)?)? else {
+        return Ok(false);
+    };
+    pending.write_all(text.as_bytes())?;
+    pending.as_file().set_permissions(metadata.permissions())?;
+    pending.persist(path)?;
+    Ok(true)
 }
 
 pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) -> Result<()> {

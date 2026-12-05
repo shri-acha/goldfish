@@ -16,7 +16,7 @@ Commands look for `goldfish.toml` in the current repository. Use `--root <path>`
 
 ## Release history and upgrade windows
 
-- `releases` lists stable versions that shipped, in increasing order. A tag alone doesn't add a version. Keep withdrawn releases in the list if they shipped. Prereleases don't count.
+- `releases` lists stable versions that shipped, in increasing order. Run `goldfish release <version>` after publishing to append the version. Rerunning it for a recorded version leaves the file unchanged. A tag alone doesn't add a version. Keep withdrawn releases in the list if they shipped. Prereleases don't count.
 - `[upgrade].window` is the default number of earlier releases to consider. With `release_unit = "minor"`, list release-line versions like `1.2` instead of individual patches. With `"patch"`, each listed patch can count. The same rules apply within `0.x`.
 - Goldfish takes the newest earlier releases in the target's major version first. The latest shipped release of the immediately preceding major can fill one slot. For example, `2.0` can take the latest `1.x` directly, while an older `1.x` must upgrade to that bridge first. `0.x` to `1.0` follows the same rule. With `allow_skipped_releases = false`, only the newest eligible source counts.
 - A positive `window` on a `[[change]]` replaces the default **for that entry's retirement decision**. Verification always tests the global paths plus any extra paths from longer persisted-data windows for entries still active or being retired in the target. Shorter overrides never drop a global test path.
