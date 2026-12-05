@@ -1,6 +1,7 @@
 mod add;
 #[cfg(feature = "github-issues")]
 mod github_issues;
+mod marker;
 mod release;
 mod repository;
 mod verify;
