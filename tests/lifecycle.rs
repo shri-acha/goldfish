@@ -537,6 +537,69 @@ fn registered_changes_enter_the_review_queue_independently() {
 }
 
 #[test]
+fn add_can_place_a_marker_at_a_source_location() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write_policy(root, r#"["1.1"]"#, "", "");
+    let config = root.join("goldfish.toml");
+    let before = fs::read_to_string(&config).unwrap();
+    let source = root.join("fallback.py");
+    let original = "def handle():\r\n\treturn old_client()";
+    fs::write(&source, original).unwrap();
+    let args = [
+        "add",
+        "old-client",
+        "--kind",
+        "external-consumer",
+        "--introduced",
+        "1.2",
+        "--last-legacy-writer",
+        "1.1",
+        "--reason",
+        "Older clients use the old interface",
+    ];
+    let run = |extra: &[&str]| goldfish(root, &[args.as_slice(), extra].concat());
+
+    expect_failure(run(&["--at", "fallback.py:3"]), "line does not exist");
+    fs::write(root.join(".gitignore"), "ignored.py\n").unwrap();
+    fs::write(root.join("ignored.py"), original).unwrap();
+    expect_failure(run(&["--at", "ignored.py:2"]), "source file is ignored");
+    fs::write(
+        root.join("fallback.rs"),
+        "// goldfish:compat other\nold_client();\n",
+    )
+    .unwrap();
+    expect_failure(run(&["--at", "fallback.rs:2"]), "different or malformed");
+    fs::write(root.join("fallback.sql"), "SELECT old_client();\n").unwrap();
+    let sql = expect_success(run(&["--at", "fallback.sql:1", "--dry-run"]));
+    assert!(sql.contains("-- goldfish:compat old-client"));
+    fs::write(root.join("fallback.custom"), "old_client();\n").unwrap();
+    let custom = expect_success(run(&[
+        "--at",
+        "fallback.custom:1",
+        "--comment-prefix",
+        "//",
+        "--dry-run",
+    ]));
+    assert!(custom.contains("// goldfish:compat old-client"));
+    fs::remove_file(root.join("fallback.rs")).unwrap();
+    let preview = expect_success(run(&["--at", "fallback.py:2", "--dry-run"]));
+    assert!(preview.contains("[[change]]"));
+    assert!(preview.contains("\t# goldfish:compat old-client"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), before);
+    assert_eq!(fs::read_to_string(&source).unwrap(), original);
+
+    expect_success(run(&["--at", "fallback.py:2"]));
+    expect_failure(run(&["--at", "fallback.py:2"]), "duplicate change ID");
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "def handle():\r\n\t# goldfish:compat old-client\r\n\treturn old_client()"
+    );
+    expect_success(goldfish(root, &["check", "--target", "1.2"]));
+}
+
+#[test]
 fn init_does_not_overwrite_existing_policy() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();

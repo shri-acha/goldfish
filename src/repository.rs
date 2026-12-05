@@ -174,56 +174,74 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
     Ok(())
 }
 
+pub fn source_paths(root: &Path, pathspec: &[&str]) -> Result<Vec<u8>> {
+    let mut args = vec![
+        "--literal-pathspecs",
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--deduplicate",
+        "-z",
+        "--",
+    ];
+    args.extend_from_slice(pathspec);
+    git(root, &args)
+}
+
+pub fn source_metadata(root: &Path, relative: &Path) -> Result<Option<fs::Metadata>> {
+    if relative == Path::new(CONFIG) {
+        return Ok(None);
+    }
+    // Do not follow symlinked paths, including tracked files replaced by symlinked directories.
+    let mut path = root.to_path_buf();
+    let mut metadata = None;
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            bail!(
+                "expected a repository-relative source path: {}",
+                relative.display()
+            );
+        };
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() => metadata = Some(meta),
+            Ok(_) => return Ok(None),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err).with_context(|| format!("inspect {}", path.display())),
+        }
+    }
+    Ok(metadata.filter(fs::Metadata::is_file))
+}
+
+pub fn marker_suffix(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let comment = line
+        .strip_prefix("//")
+        .or_else(|| line.strip_prefix('#'))
+        .or_else(|| line.strip_prefix("--"))?;
+    comment.trim_start().strip_prefix("goldfish:compat")
+}
+
 pub fn scan(root: &Path) -> Result<Markers> {
-    let paths = git(
-        root,
-        &[
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--deduplicate",
-            "-z",
-        ],
-    )?;
+    let paths = source_paths(root, &[])?;
     let mut markers = Markers::new();
     for bytes in paths
         .split(|&byte| byte == 0)
         .filter(|path| !path.is_empty())
     {
         let relative = git_path(bytes)?;
-        let path = root.join(&relative);
-        // Do not follow symlinked paths, including tracked files replaced by symlinked directories.
-        let mut parent = root.to_path_buf();
-        let mut regular_path = true;
-        for component in relative.components() {
-            let Component::Normal(part) = component else {
-                bail!("unexpected Git path: {}", relative.display());
-            };
-            parent.push(part);
-            match fs::symlink_metadata(&parent) {
-                Ok(meta) if !meta.file_type().is_symlink() => (),
-                Ok(_) => {
-                    regular_path = false;
-                    break;
-                }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    regular_path = false;
-                    break;
-                }
-                Err(err) => {
-                    return Err(err).with_context(|| format!("inspect {}", parent.display()));
-                }
-            }
-        }
-        if !regular_path || !path.is_file() || relative == Path::new(CONFIG) {
+        if source_metadata(root, &relative)?.is_none() {
             continue;
         }
+        let path = root.join(&relative);
         let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
@@ -233,15 +251,7 @@ pub fn scan(root: &Path) -> Result<Markers> {
         }
         let mut lines = text.lines().enumerate();
         while let Some((index, source_line)) = lines.next() {
-            let line = source_line.trim_start();
-            let Some(comment) = line
-                .strip_prefix("//")
-                .or_else(|| line.strip_prefix('#'))
-                .or_else(|| line.strip_prefix("--"))
-            else {
-                continue;
-            };
-            let Some(marker) = comment.trim_start().strip_prefix("goldfish:compat") else {
+            let Some(marker) = marker_suffix(source_line) else {
                 continue;
             };
             let location = format!("{}:{}", relative.display(), index + 1);

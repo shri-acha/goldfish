@@ -71,6 +71,8 @@ goldfish check --target 1.4
 
 Use `goldfish add` to register a change and print its marker. Omit `--window` to inherit the project default. For persisted data with eager migration enabled, configure the upgrade commands and both per-change assertions first, then pass the application’s migration ID with `--migration`.
 
+Pass `--at PATH:LINE` to insert the marker above the fallback as part of registration. Paths are relative to the repository root and line numbers start at 1. Use `--dry-run` with `--at` to preview both edits, or `--comment-prefix` to specify `#`, `//`, or `--` when Goldfish cannot infer the comment syntax.
+
 Run `goldfish status --target 1.4 --review-only` to see which changes need review and where they are marked. Add `--json` for CI; an empty queue is reported as `"changes": []`. Use `--verify` separately to run the project’s upgrade commands.
 
 1. **Set up once.** Run `goldfish init` in your repository. List your published releases and set how many earlier releases you support for direct upgrades. In PR CI, run `goldfish check --target <planned-version> --base <base-commit>` once the base commit contains `goldfish.toml`. The target is the version the PR is meant to ship in.
