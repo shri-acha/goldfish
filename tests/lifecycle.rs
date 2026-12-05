@@ -508,19 +508,14 @@ fn registered_changes_enter_the_review_queue_independently() {
         }
         serde_json::from_str::<serde_json::Value>(&expect_success(goldfish(root, &args))).unwrap()
     };
-    for (target, history) in [("1.2", r#"["1.1"]"#), ("1.3", r#"["1.1", "1.2"]"#)] {
-        fs::write(&path, declarations.replacen(r#"["1.1"]"#, history, 1)).unwrap();
+    for target in ["1.2", "1.3"] {
         assert_eq!(report(target, true)["changes"], serde_json::json!([]));
         assert_eq!(
             report(target, false)["changes"][0]["requiring_sources"],
             serde_json::json!(["1.1.0"])
         );
+        expect_success(goldfish(root, &["release", target]));
     }
-    fs::write(
-        &path,
-        declarations.replacen(r#"["1.1"]"#, r#"["1.1", "1.2", "1.3"]"#, 1),
-    )
-    .unwrap();
     let queue = report("1.4", true);
     let changes = queue["changes"].as_array().unwrap();
     assert_eq!(changes.len(), 1);
@@ -530,11 +525,7 @@ fn registered_changes_enter_the_review_queue_independently() {
     );
     assert_eq!(changes[0]["window"], 2);
     assert_eq!(report("1.4", false)["changes"][1]["state"], "required");
-    fs::write(
-        &path,
-        declarations.replacen(r#"["1.1"]"#, r#"["1.1", "1.2", "1.3", "1.4"]"#, 1),
-    )
-    .unwrap();
+    expect_success(goldfish(root, &["release", "1.4"]));
     let queue = report("1.5", true);
     assert_eq!(queue["changes"][1]["window"], 3);
     assert!(
@@ -553,6 +544,58 @@ fn init_does_not_overwrite_existing_policy() {
     expect_success(goldfish(root, &["init"]));
     expect_success(goldfish(root, &["check", "--target", "v1.1"]));
     expect_failure(goldfish(root, &["init"]), "goldfish.toml");
+}
+
+#[test]
+fn release_appends_to_the_history_and_leaves_other_policy_text_intact() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let path = root.join("goldfish.toml");
+    expect_success(goldfish(root, &["init"]));
+    let starter = fs::read_to_string(&path).unwrap();
+    expect_success(goldfish(root, &["release", "v1.1"]));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        starter.replace("releases = []", r#"releases = ["1.1.0"]"#)
+    );
+
+    let original = starter.replace(
+        "releases = []",
+        "'releases' = [\r\n  '1.1', # first release\r\n] # published versions",
+    );
+    fs::write(&path, &original).unwrap();
+    expect_success(goldfish(root, &["release", "1.3"]));
+    let updated = original.replace(
+        "] # published versions",
+        "  \"1.3.0\",\r\n] # published versions",
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+
+    expect_success(goldfish(root, &["release", "v1.1.0"]));
+    expect_failure(goldfish(root, &["release", "1.2"]), "release history");
+    expect_failure(goldfish(root, &["release", "1.3.1"]), "not a minor release");
+    assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+
+    expect_success(goldfish(
+        root,
+        &[
+            "add",
+            "old-client",
+            "--kind",
+            "external-consumer",
+            "--introduced",
+            "1.4",
+            "--last-legacy-writer",
+            "1.3",
+            "--reason",
+            "Older clients use the old interface",
+        ],
+    ));
+    let with_change = fs::read_to_string(&path).unwrap();
+    expect_failure(goldfish(root, &["release", "1.5"]), "record release 1.5.0");
+    assert_eq!(fs::read_to_string(&path).unwrap(), with_change);
+    expect_success(goldfish(root, &["release", "1.4"]));
+    expect_success(goldfish(root, &["release", "1.5"]));
 }
 
 #[cfg(feature = "github-issues")]

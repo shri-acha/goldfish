@@ -1,6 +1,7 @@
 mod add;
 #[cfg(feature = "github-issues")]
 mod github_issues;
+mod release;
 mod repository;
 mod verify;
 
@@ -14,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use goldfish::policy::{ChangeKind, Release};
 
-const STARTER: &str = r#"# Published releases, in order. Add a version here once it is published.
+const STARTER: &str = r#"# Published releases, in order. Run goldfish release <version> after publication.
 releases = []
 
 [upgrade]
@@ -53,6 +54,11 @@ enum Action {
     Init,
     /// Register a compatibility change and print its source marker
     Add(add::Add),
+    /// Append a published release to goldfish.toml
+    Release {
+        /// Published stable version (for example, 1.2 or v1.2.0)
+        version: Release,
+    },
     /// Check source markers and verify introductions and retirements due in this release
     Check {
         #[arg(long)]
@@ -109,6 +115,9 @@ fn run(cli: Cli) -> Result<()> {
     if let Action::Add(args) = cli.command {
         return args.run(&root);
     }
+    if let Action::Release { version } = cli.command {
+        return release::record(&root, &version);
+    }
     if let Action::RemovalPrs {
         target,
         base_branch,
@@ -151,7 +160,9 @@ fn run(cli: Cli) -> Result<()> {
             );
             target
         }
-        Action::Init | Action::Add(_) | Action::RemovalPrs { .. } => unreachable!(),
+        Action::Init | Action::Add(_) | Action::Release { .. } | Action::RemovalPrs { .. } => {
+            unreachable!()
+        }
     };
     policy.validate_target(target)?;
     ensure!(
@@ -183,7 +194,9 @@ fn run(cli: Cli) -> Result<()> {
         } => status(&root, &policy, target, *verify, *review_only, *json)?,
         #[cfg(feature = "github-issues")]
         Action::Issues { publish, .. } => github_issues::run(&root, &policy, target, *publish)?,
-        Action::Init | Action::Add(_) | Action::RemovalPrs { .. } => unreachable!(),
+        Action::Init | Action::Add(_) | Action::Release { .. } | Action::RemovalPrs { .. } => {
+            unreachable!()
+        }
     }
     Ok(())
 }
