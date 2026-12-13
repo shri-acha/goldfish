@@ -77,6 +77,22 @@ When a verification hook fails, Goldfish prints the source commit, target, faile
 
 Once a later release ships, the retired entry's assertions can be removed while the declaration stays. Test results apply to the fixtures and versions exercised; they don't demonstrate that production users have upgraded. See [`tests/lifecycle.rs`](tests/lifecycle.rs) and [`tests/fixtures/workflows.sh`](tests/fixtures/workflows.sh) for a runnable example (`nix flake check`).
 
+### Verifying a multi-hop route
+
+To test a specific sequence in addition to the direct paths, list its source, intermediate releases and final target in `goldfish.toml`:
+
+```toml
+[[verification.routes]]
+releases = ["1.1", "1.2", "1.3"]
+assertion = ["python3", "verify_upgrade.py", "assert-stored-format-for-target"]
+```
+
+Goldfish runs this route when verifying `1.3`. Every adjacent pair must be a supported direct hop under the policy, and every release before the target needs a published tag. If the route's starting release is excluded from direct upgrades to the final target, Goldfish also verifies its direct rejection on a separate fixture. Configuring a route doesn't widen upgrade windows or change retirement eligibility.
+
+`prepare` runs once for the route, using the starting tag's writer. All hops share that `GOLDFISH_WORK_DIR`. On each hop, `GOLDFISH_SOURCE` and `GOLDFISH_TARGET` identify the two ends; `GOLDFISH_SOURCE_DIR` and `GOLDFISH_TARGET_DIR` point to their checkouts. Goldfish runs the configured `upgrade` command **from the destination checkout**: each intermediate tag must contain the release's upgrade entry point at the configured relative path. The final hop uses the current working tree, including uncommitted changes.
+
+The route assertion and snapshot run from the current repository root. Make the assertion read the stored state and check the format expected for `GOLDFISH_TARGET`. On each hop Goldfish runs the assertion and snapshots the data, repeats the same upgrade and assertion, and compares snapshots before advancing. On the final hop it also runs the usual change assertions on both passes.
+
 ## CI and GitHub review issues
 
 ### Automatic removal PRs
