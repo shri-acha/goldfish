@@ -304,12 +304,7 @@ echo 'API check passed'
     assert_eq!(expect_success(output), "API check passed\n");
 }
 
-#[test]
-fn external_consumer_retires_with_signoff_instead_of_upgrade_fixtures() {
-    let repo = tempfile::tempdir().unwrap();
-    let root = repo.path();
-    git(root, &["init", "-q"]);
-    let change = r#"
+const EXTERNAL_CHANGE: &str = r#"
 [[change]]
 id = "old-client"
 kind = "external-consumer"
@@ -317,7 +312,13 @@ introduced = "1.2"
 last_legacy_writer = "1.1"
 reason = "Old clients send the retired request format."
 "#;
-    write_policy(root, r#"["1.1", "1.2"]"#, change, "");
+
+#[test]
+fn external_consumer_retires_with_signoff_instead_of_upgrade_fixtures() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write_policy(root, r#"["1.1", "1.2"]"#, EXTERNAL_CHANGE, "");
     let mut args = vec!["retire", "old-client", "--target", "1.3"];
     expect_failure(
         goldfish(root, &args),
@@ -337,6 +338,54 @@ reason = "Old clients send the retired request format."
     expect_failure(goldfish(root, &args), "already retired in 1.3.0");
     assert_eq!(fs::read_to_string(&config).unwrap(), retirement);
     expect_success(goldfish(root, &["check", "--target", "1.3"]));
+}
+
+#[test]
+fn strict_external_consumer_retirement_requires_clear_window_and_signoff() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let config = root.join("goldfish.toml");
+    let strict_change =
+        format!("require_external_consumer_window = true\n{EXTERNAL_CHANGE}window = 3\n");
+    write_policy(root, r#"["1.1", "1.2", "1.3"]"#, &strict_change, "");
+    commit(root);
+    let active = fs::read_to_string(&config).unwrap();
+    let mut retire = [
+        "retire",
+        "old-client",
+        "--target",
+        "1.4",
+        "--evidence",
+        "https://example.com/approval",
+    ];
+    let blocked = "a supported source still needs the compatibility code";
+    expect_failure(goldfish(root, &retire), blocked);
+    assert_eq!(fs::read_to_string(&config).unwrap(), active);
+
+    let edited =
+        format!("{active}retired = '1.4'\nretirement_evidence = 'https://example.com/approval'\n");
+    fs::write(&config, &edited).unwrap();
+    let check = ["check", "--target", "1.4", "--base", "HEAD"];
+    expect_failure(goldfish(root, &check), blocked);
+    fs::write(
+        &config,
+        edited.replace(
+            "require_external_consumer_window = true",
+            "require_external_consumer_window = false",
+        ),
+    )
+    .unwrap();
+    expect_failure(goldfish(root, &check), "change policy settings separately");
+
+    write_policy(root, r#"["1.1", "1.2", "1.3", "1.4"]"#, &strict_change, "");
+    retire[3] = "1.5";
+    expect_failure(
+        goldfish(root, &retire[..4]),
+        "requires a retirement_evidence HTTPS link",
+    );
+    expect_success(goldfish(root, &retire));
+    expect_success(goldfish(root, &["check", "--target", "1.5"]));
 }
 
 #[test]

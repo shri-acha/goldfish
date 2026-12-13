@@ -60,7 +60,11 @@ Keep the fallback in `1.3`. Run `goldfish release 1.2` and `goldfish release 1.3
 goldfish status --target 1.4 --review-only
 ```
 
-Goldfish lists `old-name-field` for review. Once a maintainer signs off, remove the fallback and its marker, then record the retirement. Replace the example URL with the actual sign-off link:
+Goldfish lists `old-name-field` for review.
+
+By default, sign-off also permits early retirement. To enforce the window, set `require_external_consumer_window = true` in the existing `[compat]` table. In this example, Goldfish then rejects retirement at `1.3` even with sign-off, and still requires sign-off at `1.4`.
+
+Once a maintainer signs off, remove the fallback and its marker, then record the retirement. Replace the example URL with the actual sign-off link:
 
 ```sh
 goldfish retire old-name-field --target 1.4 \
