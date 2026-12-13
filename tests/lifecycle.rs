@@ -594,15 +594,44 @@ fn major_upgrade_bridge_uses_one_slot_in_the_window() {
     let root = repo.path();
     write_policy(root, r#"["0.7", "0.8", "0.9", "1.0", "1.1"]"#, "", "");
     let output = expect_success(goldfish(root, &["status", "--target", "1.2"]));
-    assert!(output.ends_with("1.1.0, 1.0.0\n"));
+    assert!(output.contains("default direct upgrade sources: 1.1.0, 1.0.0\n"));
+    assert!(!output.contains("previous-major bridge"));
 
     write_policy(root, r#"["0.7", "0.8", "0.9", "1.0"]"#, "", "");
     let output = expect_success(goldfish(root, &["status", "--target", "1.1"]));
-    assert!(output.ends_with("1.0.0, 0.9.0\n"));
+    assert!(output.contains("default direct upgrade sources: 1.0.0, 0.9.0\n"));
+    assert!(output.contains("0.9.0: default window (2); previous-major bridge"));
 
     write_policy(root, r#"["0.7", "0.8", "0.9"]"#, "", "");
     let output = expect_success(goldfish(root, &["status", "--target", "1.0"]));
-    assert!(output.ends_with(": 0.9.0\n"));
+    assert!(output.contains("default direct upgrade sources: 0.9.0\n"));
+}
+
+#[test]
+fn status_explains_a_bridge_added_by_a_longer_data_window() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write_policy(
+        root,
+        r#"["1.1", "1.2", "2.0", "2.1"]"#,
+        CHANGE,
+        "window = 3\n",
+    );
+    let output = expect_success(goldfish(
+        root,
+        &["status", "--target", "2.2", "--json", "--review-only"],
+    ));
+    let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["sources"], serde_json::json!(["2.1.0", "2.0.0"]));
+    assert_eq!(
+        report["verification"],
+        serde_json::json!({"state": "planned", "sources": [
+            {"source": "2.1.0", "reasons": ["default window (2)"]},
+            {"source": "2.0.0", "reasons": ["default window (2)"]},
+            {"source": "1.2.0", "reasons": ["persisted-data window (3): workflow-step", "previous-major bridge"]}
+        ]})
+    );
 }
 
 #[test]
@@ -654,6 +683,15 @@ fn change_window_overrides_retirement_without_dropping_global_verification() {
     assert!(output.contains("workflow-step: eligible by release window"));
     assert!(output.contains("Verified 1.3.0 -> 1.4.0"));
     assert_eq!(output.matches("Verified rejection of ").count(), 2);
+    let output = goldfish(root, &["status", "--target", "1.4", "--verify", "--json"]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Verified 1.3.0 -> 1.4.0"));
+    let report: serde_json::Value = serde_json::from_str(&expect_success(output)).unwrap();
+    assert_eq!(
+        report["verification"],
+        serde_json::json!({"state": "executed", "sources": [
+            {"source": "1.3.0", "reasons": ["default window (2)"]}
+        ]})
+    );
     fs::remove_file(root.join("sequential")).unwrap();
     fs::remove_file(root.join("extend-window")).unwrap();
 

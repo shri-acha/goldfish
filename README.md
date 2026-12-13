@@ -77,6 +77,12 @@ This updates the existing `[[change]]` entry in `goldfish.toml`. Omit `--evidenc
 goldfish check --target 1.4
 ```
 
+### Read a verification plan
+
+`goldfish status --target 2.2 --json` keeps the default direct upgrade releases in `sources`. The additional `verification.sources` array lists each supported fixture source and its `reasons`, newest first. For example, a default window of two might include `2.1` and `2.0`. A persisted-data change with a window of three can also include the last `1.x` release: its reasons identify the change and the previous-major bridge. The bridge occupies a window slot. Unsupported fixtures used to test rejection are outside this list.
+
+`verification.state` is `planned` unless you add `--verify`. With `--verify --json`, verification progress goes to stderr; a successful run emits an `executed` report on stdout. `--review-only` filters the change list but preserves the verification plan.
+
 See [Architecture and setup](ARCHITECTURE.md) for release windows, upgrade tests, retirement rules, and GitHub issue setup.
 
 ## Develop Goldfish

@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     ffi::OsStr,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -10,7 +11,7 @@ use goldfish::policy::{Change, Policy, Release, Verification};
 
 use crate::repository::git;
 
-pub fn run(root: &Path, policy: &Policy, target: &Release) -> Result<()> {
+pub fn run(root: &Path, policy: &Policy, target: &Release, progress: &mut dyn Write) -> Result<()> {
     let verification = policy
         .verification
         .as_ref()
@@ -81,13 +82,22 @@ pub fn run(root: &Path, policy: &Policy, target: &Release) -> Result<()> {
 
     for source in supported.iter().chain(&excluded) {
         let mut fixture = Fixture::prepare(root, verification, source, target)?;
+        writeln!(
+            progress,
+            "Prepared {source} fixture from refs/tags/v{source} at {}",
+            fixture.commit
+        )?;
         for (change, witness) in changes.iter().zip(&witnesses) {
             if witness == source {
                 fixture.checked(
                     &format!("legacy_present {}", change.id),
                     &verification.legacy_present[&change.id],
                 )?;
-                println!("Confirmed legacy data for {} from {source}", change.id);
+                writeln!(
+                    progress,
+                    "Confirmed legacy data for {} from {source}",
+                    change.id
+                )?;
             }
         }
         if excluded.contains(source) {
@@ -114,7 +124,10 @@ pub fn run(root: &Path, policy: &Policy, target: &Release) -> Result<()> {
                     anyhow!("rejected upgrade changed stored data"),
                 ));
             }
-            println!("Verified rejection of {source} -> {target} (stored data unchanged)");
+            writeln!(
+                progress,
+                "Verified rejection of {source} -> {target} (stored data unchanged)"
+            )?;
             continue;
         }
 
@@ -132,6 +145,7 @@ pub fn run(root: &Path, policy: &Policy, target: &Release) -> Result<()> {
             fixture.checkout = fixture.destination.clone();
             fixture.commit = commit;
         }
+        writeln!(progress, "Verified {source} -> {target} (including retry)")?;
         fixture.target = target;
         fixture.destination = root.to_owned();
         fixture.verify_hop(verification, &changes, Some(&route.assertion))?;
