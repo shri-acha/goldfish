@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
-    fs,
-    io::Write,
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -242,35 +242,96 @@ pub fn scan(root: &Path) -> Result<Markers> {
             continue;
         }
         let path = root.join(&relative);
-        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        if text.contains('\0') {
-            continue;
-        }
-        let mut lines = text.lines().enumerate();
-        while let Some((index, source_line)) = lines.next() {
-            let Some(marker) = marker_suffix(source_line) else {
-                continue;
-            };
-            let location = format!("{}:{}", relative.display(), index + 1);
-            let id = marker.trim();
-            ensure!(
-                marker.starts_with(char::is_whitespace) && valid_id(id),
-                "{location}: expected goldfish:compat <change-id>"
-            );
-            markers.entry(id.to_owned()).or_default().push(Marker {
-                location,
-                #[cfg(feature = "github-issues")]
-                excerpt: std::iter::once(source_line)
-                    .chain(lines.clone().take(5).map(|(_, line)| line))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            });
+        let mut file = File::open(&path).with_context(|| format!("read {}", path.display()))?;
+        if let Some(found) =
+            scan_file(&mut file, &relative).with_context(|| format!("scan {}", path.display()))?
+        {
+            for (id, marker) in found {
+                markers.entry(id).or_default().push(marker);
+            }
         }
     }
     Ok(markers)
+}
+
+fn scan_file(file: &mut File, relative: &Path) -> Result<Option<Vec<(String, Marker)>>> {
+    // Validate before assembling lines: a binary file might have no newline at all.
+    if !is_source_text(file)? {
+        return Ok(None);
+    }
+    file.rewind()?;
+    let mut found: Vec<(String, Marker)> = Vec::new();
+    let mut malformed = None;
+    #[cfg(feature = "github-issues")]
+    let mut excerpts: std::collections::VecDeque<(usize, usize)> = Default::default();
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line = match line {
+            Ok(line) if !line.contains('\0') => line,
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        #[cfg(feature = "github-issues")]
+        {
+            for &(marker_index, _) in &excerpts {
+                let marker = &mut found[marker_index].1;
+                marker.excerpt.push('\n');
+                marker.excerpt.push_str(&line);
+            }
+            if excerpts
+                .front()
+                .is_some_and(|&(_, start)| index - start == 5)
+            {
+                excerpts.pop_front();
+            }
+        }
+        let Some(suffix) = marker_suffix(&line) else {
+            continue;
+        };
+        let id = suffix.trim();
+        let location = format!("{}:{}", relative.display(), index + 1);
+        if !suffix.starts_with(char::is_whitespace) || !valid_id(id) {
+            malformed.get_or_insert(location);
+            continue;
+        }
+        #[cfg(feature = "github-issues")]
+        excerpts.push_back((found.len(), index));
+        found.push((
+            id.to_owned(),
+            Marker {
+                location,
+                #[cfg(feature = "github-issues")]
+                excerpt: line,
+            },
+        ));
+    }
+    if let Some(location) = malformed {
+        bail!("{location}: expected goldfish:compat <change-id>");
+    }
+    Ok(Some(found))
+}
+
+fn is_source_text(file: &mut File) -> std::io::Result<bool> {
+    let mut buffer = [0; 8192];
+    let mut carry = 0;
+    loop {
+        let read = file.read(&mut buffer[carry..])?;
+        if read == 0 {
+            return Ok(carry == 0);
+        }
+        let bytes = &buffer[..carry + read];
+        if bytes.contains(&0) {
+            return Ok(false);
+        }
+        // A character can straddle two reads; keep its incomplete bytes for the next one.
+        let valid = match std::str::from_utf8(bytes) {
+            Ok(_) => bytes.len(),
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(_) => return Ok(false),
+        };
+        carry = bytes.len() - valid;
+        buffer.copy_within(valid..valid + carry, 0);
+    }
 }
 
 pub fn check_retired_marker(id: &str, markers: &Markers) -> Result<()> {

@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use goldfish::policy::{Change, ChangeKind, Policy, Release};
+use toml_edit::{Array, Document, DocumentMut, Item, Value};
 
 use crate::{marker, repository};
 
@@ -49,8 +50,24 @@ impl Add {
         let mut placement = None;
         repository::edit_policy(root, |mut text| {
             let declaration = toml::to_string(&change)?;
-            text.push_str("\n[[change]]\n");
-            text.push_str(&declaration);
+            let document = Document::parse(text.as_str())?;
+            let preview = if let Some(changes) = document.get("change").and_then(Item::as_array) {
+                let entry = Value::InlineTable(
+                    declaration
+                        .parse::<DocumentMut>()?
+                        .into_table()
+                        .into_inline_table(),
+                );
+                let entry = entry.to_string();
+                for (offset, insertion) in inline_insertions(&text, changes, &entry)? {
+                    text.insert_str(offset, &insertion);
+                }
+                format!("Would append to the change array in goldfish.toml:\n{entry}")
+            } else {
+                text.push_str("\n[[change]]\n");
+                text.push_str(&declaration);
+                format!("Would append to goldfish.toml:\n[[change]]\n{declaration}")
+            };
             let policy = Policy::parse(&text).with_context(|| match change.kind {
                 ChangeKind::PersistedData => format!("register {}: for eager migrations supply --migration and configure real verification.prepare, upgrade, snapshot, legacy_present.{} and assertions.{} commands", change.id, change.id, change.id),
                 ChangeKind::ExternalConsumer => format!("register {}", change.id),
@@ -66,7 +83,7 @@ impl Add {
                 let marker =
                     marker::Placement::plan(root, at, self.comment_prefix.as_deref(), &change.id)?;
                 if self.dry_run {
-                    println!("Would append to goldfish.toml:\n[[change]]\n{declaration}");
+                    println!("{preview}");
                     marker.preview();
                     return Ok(None);
                 }
@@ -90,5 +107,45 @@ impl Add {
             change.id, change.id
         );
         Ok(())
+    }
+}
+
+fn inline_insertions(text: &str, changes: &Array, entry: &str) -> Result<Vec<(usize, String)>> {
+    // Insert at the parsed spans to retain the rest of the document byte for byte.
+    let array = changes.span().context("missing change array span")?;
+    let last = changes.iter().last().and_then(Value::span);
+    let close = array.end - 1;
+    let after_last = last.as_ref().map_or(array.start + 1, |span| span.end);
+    if let Some((before_close, closing_indent)) = text[after_last..close].rsplit_once('\n')
+        && closing_indent.trim().is_empty()
+    {
+        let newline = if before_close.ends_with('\r') {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let indent = last
+            .as_ref()
+            .and_then(|span| text[array.start..span.start].rsplit_once('\n'))
+            .map(|(_, indent)| indent)
+            .filter(|indent| indent.trim().is_empty());
+        let default_indent = format!("{closing_indent}    ");
+        let indent = indent.unwrap_or(&default_indent);
+        let trailing_comma = if changes.trailing_comma() || last.is_none() {
+            ","
+        } else {
+            ""
+        };
+        let mut insertions = vec![(
+            close - closing_indent.len(),
+            format!("{indent}{entry}{trailing_comma}{newline}"),
+        )];
+        if last.is_some() && !changes.trailing_comma() {
+            insertions.push((after_last, ",".into()));
+        }
+        Ok(insertions)
+    } else {
+        let separator = if last.is_some() { ", " } else { "" };
+        Ok(vec![(after_last, format!("{separator}{entry}"))])
     }
 }

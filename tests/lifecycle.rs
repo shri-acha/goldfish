@@ -340,6 +340,95 @@ reason = "Old clients send the retired request format."
 }
 
 #[test]
+fn add_appends_to_inline_change_arrays() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let config = root.join("goldfish.toml");
+    let add = |id| {
+        goldfish(
+            root,
+            &[
+                "add",
+                id,
+                "--kind",
+                "external-consumer",
+                "--introduced",
+                "1.2",
+                "--last-legacy-writer",
+                "1.1",
+                "--reason",
+                "Old client",
+            ],
+        )
+    };
+
+    let empty = format!("releases = ['1.1']\nchange = [] # keep array\n{BASE}");
+    fs::write(&config, &empty).unwrap();
+    expect_success(add("old-client"));
+    let updated = fs::read_to_string(&config).unwrap();
+    let declaration = updated.split_once("change = [").unwrap().1;
+    let declaration = declaration.split_once("] # keep array").unwrap().0;
+    assert!(declaration.contains("id = \"old-client\""));
+    assert_eq!(updated, empty.replace("[]", &format!("[{declaration}]")));
+
+    let multiline = format!(
+        "releases = ['1.1']\nchange = [\n    {}, # keep entry\n] # keep array\n{BASE}",
+        declaration.trim()
+    )
+    .replace('\n', "\r\n");
+    fs::write(&config, &multiline).unwrap();
+    expect_success(add("older-client"));
+    assert_eq!(
+        fs::read_to_string(config).unwrap(),
+        multiline.replace(
+            "\r\n] # keep array",
+            &format!(
+                "\r\n    {},\r\n] # keep array",
+                declaration.trim().replace("old-client", "older-client")
+            ),
+        ),
+    );
+}
+
+#[test]
+fn marker_scan_ignores_binary_files_and_preserves_text_line_numbers() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write_policy(
+        root,
+        r#"["1.1"]"#,
+        r#"
+[[change]]
+id = "old-client"
+kind = "external-consumer"
+introduced = "1.2"
+last_legacy_writer = "1.1"
+reason = "Old client"
+"#,
+        "",
+    );
+
+    for (name, invalid_byte) in [("nul", 0), ("invalid-utf8", 255)] {
+        let mut bytes = b"# goldfish:compat unknown\n# goldfish:compat-invalid\n".to_vec();
+        bytes.resize(32 * 1024, b'a');
+        bytes.push(invalid_byte);
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    expect_failure(
+        goldfish(root, &["check", "--target", "1.2"]),
+        "old-client: missing marker",
+    );
+
+    // Split a multibyte character across the scanner's read boundary.
+    let source = format!("{}é\r\n# goldfish:compat old-client", " ".repeat(8191));
+    fs::write(root.join("fallback.py"), source).unwrap();
+    expect_success(goldfish(root, &["check", "--target", "1.2"]));
+    let status = expect_success(goldfish(root, &["status", "--target", "1.2"]));
+    assert!(status.contains("fallback.py:2"));
+}
+
+#[test]
 fn retire_updates_only_the_selected_inline_declaration() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
@@ -719,6 +808,12 @@ fn previews_and_publishes_one_issue_for_an_eligible_fallback() {
     )
     .unwrap();
 
+    fs::write(
+        root.join("worker.py"),
+        "import sys\r\n# goldfish:compat workflow-step\r\n# 1\r\n# 2\r\n# 3\r\n# 4\r\n# 5\r\n# outside excerpt\r\n",
+    )
+    .unwrap();
+
     let gh = bin.path().join("gh");
     fs::write(
         &gh,
@@ -776,8 +871,12 @@ fi
     .unwrap();
     let preview = expect_success(issue_command(&[]));
     assert!(preview.contains("Would propose in example/project"));
-    assert!(preview.contains("```\n# goldfish:compat workflow-step\nprint('legacy')\n```"));
-    assert!(!preview.contains("fallback.py:1"));
+    assert!(preview.contains(
+        "` fallback.py:1 `\n\n```\n# goldfish:compat workflow-step\nprint('legacy')\n```"
+    ));
+    assert!(preview.contains(
+        "` worker.py:2 `\n\n```\n# goldfish:compat workflow-step\n# 1\n# 2\n# 3\n# 4\n# 5\n```"
+    ));
     assert!(!root.join("issue-key").exists());
 
     let publish = ["--target", "1.4", "--publish"];

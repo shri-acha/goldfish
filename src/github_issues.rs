@@ -76,7 +76,14 @@ pub fn run(root: &Path, policy: &Policy, target: &Release, publish: bool) -> Res
             |markers| {
                 markers
                     .iter()
-                    .map(|marker| code_block(&marker.excerpt))
+                    .map(|marker| {
+                        let location = marker.location.replace('\n', "\\n").replace('\r', "\\r");
+                        let fence = backtick_fence(&location, 1);
+                        format!(
+                            "{fence} {location} {fence}\n\n{}",
+                            code_block(&marker.excerpt)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n\n")
             },
@@ -120,13 +127,13 @@ pub fn run(root: &Path, policy: &Policy, target: &Release, publish: bool) -> Res
 }
 
 fn code_block(excerpt: &str) -> String {
-    let longest_run = excerpt
-        .split(|ch| ch != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
-    let fence = "`".repeat(3.max(longest_run + 1));
+    let fence = backtick_fence(excerpt, 3);
     format!("{fence}\n{excerpt}\n{fence}")
+}
+
+fn backtick_fence(text: &str, minimum: usize) -> String {
+    let longest_run = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    "`".repeat(minimum.max(longest_run + 1))
 }
 
 fn gh(root: &Path, args: &[&str]) -> Result<String> {
