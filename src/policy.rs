@@ -65,6 +65,8 @@ pub struct UpgradePolicy {
 pub struct CompatPolicy {
     pub require_marker: bool,
     pub require_eager_migration: bool,
+    #[serde(default)]
+    pub require_external_consumer_window: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, clap::ValueEnum, PartialEq)]
@@ -193,12 +195,16 @@ impl Policy {
                     retired > &change.introduced,
                     "{id}: retired must follow introduced"
                 );
-                match change.kind {
-                    ChangeKind::PersistedData => ensure!(
+                if change.kind == ChangeKind::PersistedData
+                    || self.compat.require_external_consumer_window
+                {
+                    ensure!(
                         self.requiring_sources(change, retired).next().is_none(),
                         "{id}: cannot retire in {retired}; a supported source still needs the compatibility code"
-                    ),
-                    ChangeKind::ExternalConsumer => ensure!(
+                    );
+                }
+                if change.kind == ChangeKind::ExternalConsumer {
+                    ensure!(
                         change
                             .retirement_evidence
                             .as_deref()
@@ -208,7 +214,7 @@ impl Policy {
                                 })
                             }),
                         "{id}: external-consumer retirement requires a retirement_evidence HTTPS link"
-                    ),
+                    );
                 }
             }
             if change.kind == ChangeKind::PersistedData
