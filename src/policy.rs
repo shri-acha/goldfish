@@ -337,19 +337,44 @@ impl Policy {
         target: &'a Release,
     ) -> impl Iterator<Item = &'a Release> {
         let extra_window = self
-            .active_changes(target)
-            .filter(|change| {
-                change.kind == ChangeKind::PersistedData
-                    && change
-                        .retired
-                        .as_ref()
-                        .is_none_or(|retired| retired >= target)
-            })
+            .extended_windows(target)
             .filter_map(|change| change.window)
             .max()
             .unwrap_or(0);
         // All windows count back from the same target, so the widest covers their union.
         self.sources_in_window(target, self.upgrade.window.max(extra_window))
+    }
+
+    fn extended_windows<'a>(&'a self, target: &'a Release) -> impl Iterator<Item = &'a Change> {
+        self.active_changes(target).filter(|change| {
+            change.kind == ChangeKind::PersistedData
+                && self.window_for(change) > self.upgrade.window
+                && change
+                    .retired
+                    .as_ref()
+                    .is_none_or(|retired| retired >= target)
+        })
+    }
+
+    pub fn verification_reasons(&self, source: &Release, target: &Release) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.sources(target).any(|release| release == source) {
+            reasons.push(format!("default window ({})", self.upgrade.window));
+        } else {
+            for change in self.extended_windows(target) {
+                let window = self.window_for(change);
+                if self
+                    .sources_in_window(target, window)
+                    .any(|release| release == source)
+                {
+                    reasons.push(format!("persisted-data window ({window}): {}", change.id));
+                }
+            }
+        }
+        if source.0.major < target.0.major {
+            reasons.push("previous-major bridge".into());
+        }
+        reasons
     }
 
     pub fn requiring_sources<'a>(

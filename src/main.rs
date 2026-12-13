@@ -87,7 +87,7 @@ enum Action {
         #[arg(long)]
         review_only: bool,
         /// Emit a machine-readable release report
-        #[arg(long, conflicts_with = "verify")]
+        #[arg(long)]
         json: bool,
     },
     /// Preview or open GitHub issues for fallbacks due for removal review
@@ -183,13 +183,13 @@ fn run(cli: Cli) -> Result<()> {
             if policy.data_changes(target).any(|change| {
                 change.retired.as_ref() == Some(target) || &change.introduced == target
             }) {
-                verify::run(&root, &policy, target)?;
+                verify::run(&root, &policy, target, &mut std::io::stdout())?;
             }
             println!("Compatibility policy passed for {target}");
         }
         Action::Verify { .. } => {
             repository::check(&policy, &repository::scan(&root)?, target)?;
-            verify::run(&root, &policy, target)?;
+            verify::run(&root, &policy, target, &mut std::io::stdout())?;
         }
         Action::Status {
             verify,
@@ -237,7 +237,26 @@ fn status(
     };
     if verify {
         repository::check(policy, &markers, target)?;
-        verify::run(root, policy, target)?;
+        if json {
+            verify::run(root, policy, target, &mut std::io::stderr())?;
+        } else {
+            verify::run(root, policy, target, &mut std::io::stdout())?;
+        }
+    }
+    let verification_state = if verify { "executed" } else { "planned" };
+    let mut verification_sources = Vec::new();
+    if !json {
+        println!("Supported verification sources ({verification_state}):");
+    }
+    for source in policy.verification_sources(target) {
+        let reasons = policy.verification_reasons(source, target);
+        if !json {
+            println!("  {source}: {}", reasons.join("; "));
+        }
+        verification_sources.push(serde_json::json!({"source": source, "reasons": reasons}));
+    }
+    if !json && verification_sources.is_empty() {
+        println!("  none");
     }
     let mut entries = Vec::new();
     for change in policy.active_changes(target) {
@@ -303,7 +322,8 @@ fn status(
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &serde_json::json!({"target": target, "sources": sources, "changes": entries})
+                &serde_json::json!({"target": target, "sources": sources, "changes": entries,
+                    "verification": {"state": verification_state, "sources": verification_sources}})
             )?
         );
     } else if review_only
