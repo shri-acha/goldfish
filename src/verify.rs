@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use goldfish::policy::{Policy, Release, Verification};
+use goldfish::policy::{Change, Policy, Release, Verification};
 
 use crate::repository::git;
 
@@ -60,6 +60,16 @@ pub fn run(root: &Path, policy: &Policy, target: &Release) -> Result<()> {
             .rev()
             .find(|source| *source < target && !supported.contains(source)),
     );
+    let routes = verification
+        .routes
+        .iter()
+        .filter(|route| route.releases.last() == Some(target));
+    excluded.extend(
+        routes
+            .clone()
+            .map(|route| &route.releases[0])
+            .filter(|source| !supported.contains(source)),
+    );
     ensure!(
         !supported.is_empty() || !excluded.is_empty(),
         "no shipped source releases to verify for {target}"
@@ -108,30 +118,23 @@ pub fn run(root: &Path, policy: &Policy, target: &Release) -> Result<()> {
             continue;
         }
 
-        let assertions = |fixture: &mut Fixture<'_>| -> Result<()> {
-            for change in &changes {
-                fixture.checked(
-                    &format!("assert {}", change.id),
-                    &verification.assertions[&change.id],
-                )?;
-            }
-            Ok(())
-        };
-        fixture.checked("upgrade", &verification.upgrade)?;
-        assertions(&mut fixture)?;
-        let first = fixture.checked("snapshot after upgrade", &verification.snapshot)?;
-        fixture.checked("retry upgrade", &verification.upgrade)?;
-        assertions(&mut fixture)?;
-        let hook = "snapshot after retry";
-        let second = fixture.checked(hook, &verification.snapshot)?;
-        if first != second {
-            return Err(fixture.retain_failure(
-                hook,
-                &verification.snapshot,
-                anyhow!("snapshot changed after retrying upgrade"),
-            ));
+        fixture.verify_hop(verification, &changes, None)?;
+    }
+    for route in routes {
+        let mut fixture = Fixture::prepare(root, verification, &route.releases[0], target)?;
+        for intermediate in &route.releases[1..route.releases.len() - 1] {
+            fixture.target = intermediate;
+            fixture.destination = fixture.work.path().join(format!("v{intermediate}"));
+            let commit = checkout_tag(root, intermediate, &fixture.destination)?;
+            println!("Route intermediate v{intermediate} at {commit}");
+            fixture.verify_hop(verification, &[], Some(&route.assertion))?;
+            fixture.source = intermediate;
+            fixture.checkout = fixture.destination.clone();
+            fixture.commit = commit;
         }
-        println!("Verified {source} -> {target} (including retry)");
+        fixture.target = target;
+        fixture.destination = root.to_owned();
+        fixture.verify_hop(verification, &changes, Some(&route.assertion))?;
     }
     Ok(())
 }
@@ -143,6 +146,7 @@ struct Fixture<'a> {
     commit: String,
     work: tempfile::TempDir,
     checkout: PathBuf,
+    destination: PathBuf,
 }
 
 impl<'a> Fixture<'a> {
@@ -158,50 +162,71 @@ impl<'a> Fixture<'a> {
         let work =
             tempfile::tempdir_in(tmp).context("create isolated upgrade fixture directory")?;
         let checkout = work.path().join("source");
-        let tag = format!("refs/tags/v{source}");
-        let commit = git(
-            root,
-            &["rev-parse", "--verify", &format!("{tag}^{{commit}}")],
-        )
-        .with_context(|| {
-            format!(
-                "{source} -> {target}, prepare: missing source tag v{source}; fetch release tags"
-            )
-        })?;
-        let commit = std::str::from_utf8(&commit)?.trim();
-        // A disposable clone avoids leaving Git worktree registrations on interrupted runs.
-        git(
-            root,
-            &[
-                "clone",
-                "--quiet",
-                "--no-hardlinks",
-                "--no-checkout",
-                "--",
-                ".",
-                checkout.to_str().context("fixture path is not UTF-8")?,
-            ],
-        )?;
-        git(&checkout, &["checkout", "--quiet", "--detach", commit])?;
+        let commit = checkout_tag(root, source, &checkout)
+            .with_context(|| format!("{source} -> {target}, prepare"))?;
         let mut fixture = Self {
             root,
             source,
             target,
-            commit: commit.into(),
+            commit,
             work,
             checkout,
+            destination: root.to_owned(),
         };
         std::fs::create_dir(fixture.work.path().join("data"))?;
         fixture.checked("prepare", &verification.prepare)?;
-        println!("Prepared {source} fixture from {tag} at {commit}");
+        println!(
+            "Prepared {source} fixture from refs/tags/v{source} at {}",
+            fixture.commit
+        );
         Ok(fixture)
     }
 
-    fn command(&self, argv: &[String]) -> Command {
+    fn verify_hop(
+        &mut self,
+        verification: &Verification,
+        changes: &[&Change],
+        route_assertion: Option<&[String]>,
+    ) -> Result<()> {
+        let mut pass = |upgrade, snapshot| -> Result<Vec<u8>> {
+            self.checked(upgrade, &verification.upgrade)?;
+            if let Some(assertion) = route_assertion {
+                self.checked("route assertion", assertion)?;
+            }
+            for change in changes {
+                self.checked(
+                    &format!("assert {}", change.id),
+                    &verification.assertions[&change.id],
+                )?;
+            }
+            self.checked(snapshot, &verification.snapshot)
+        };
+        let first = pass("upgrade", "snapshot after upgrade")?;
+        let second = pass("retry upgrade", "snapshot after retry")?;
+        if first != second {
+            return Err(self.retain_failure(
+                "snapshot after retry",
+                &verification.snapshot,
+                anyhow!("snapshot changed after retrying upgrade"),
+            ));
+        }
+        println!(
+            "Verified {} -> {} (including retry)",
+            self.source, self.target
+        );
+        Ok(())
+    }
+
+    fn command(&self, name: &str, argv: &[String]) -> Command {
         let mut command = Command::new(&argv[0]);
         command
             .args(&argv[1..])
-            .current_dir(self.root)
+            .current_dir(if matches!(name, "upgrade" | "retry upgrade") {
+                self.destination.as_path()
+            } else {
+                self.root
+            })
+            .env("GOLDFISH_TARGET_DIR", &self.destination)
             .env("GOLDFISH_SOURCE", self.source.to_string())
             .env("GOLDFISH_TARGET", self.target.to_string())
             .env("GOLDFISH_SOURCE_DIR", &self.checkout)
@@ -215,7 +240,7 @@ impl<'a> Fixture<'a> {
         argv: &[String],
         check: impl FnOnce(Output) -> Result<T>,
     ) -> Result<T> {
-        self.command(argv)
+        self.command(name, argv)
             .output()
             .with_context(|| format!("run {}", argv[0]))
             .and_then(check)
@@ -242,8 +267,11 @@ impl<'a> Fixture<'a> {
         error: anyhow::Error,
     ) -> anyhow::Error {
         self.work.disable_cleanup(true);
-        let command = self.command(argv);
-        let mut replay = format!("(cd {} && export", bash_quote(self.root.as_os_str()));
+        let command = self.command(name, argv);
+        let mut replay = format!(
+            "(cd {} && export",
+            bash_quote(command.get_current_dir().unwrap().as_os_str())
+        );
         for (key, value) in command.get_envs() {
             replay.push_str(&format!(
                 " {}={}",
@@ -265,6 +293,31 @@ impl<'a> Fixture<'a> {
             self.work.path().display(),
         )
     }
+}
+
+fn checkout_tag(root: &Path, release: &Release, checkout: &Path) -> Result<String> {
+    let tag = format!("refs/tags/v{release}");
+    let bytes = git(
+        root,
+        &["rev-parse", "--verify", &format!("{tag}^{{commit}}")],
+    )
+    .with_context(|| format!("missing source tag v{release}; fetch release tags"))?;
+    let commit = std::str::from_utf8(&bytes)?.trim();
+    // A disposable clone avoids leaving Git worktree registrations on interrupted runs.
+    git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            "--no-hardlinks",
+            "--no-checkout",
+            "--",
+            ".",
+            checkout.to_str().context("fixture path is not UTF-8")?,
+        ],
+    )?;
+    git(checkout, &["checkout", "--quiet", "--detach", commit])?;
+    Ok(commit.to_owned())
 }
 
 fn bash_quote(value: &OsStr) -> String {

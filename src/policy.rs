@@ -99,6 +99,15 @@ pub struct Verification {
     #[serde(default)]
     pub legacy_present: BTreeMap<String, Vec<String>>,
     pub rejection: Option<Rejection>,
+    #[serde(default)]
+    pub routes: Vec<VerificationRoute>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationRoute {
+    pub releases: Vec<Release>,
+    pub assertion: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -236,6 +245,21 @@ impl Policy {
             }
         }
         if let Some(v) = &self.verification {
+            for route in &v.routes {
+                ensure!(
+                    route.releases.len() >= 3,
+                    "verification route needs a source, intermediate and target"
+                );
+                for pair in route.releases.windows(2) {
+                    self.validate_target(&pair[1])?;
+                    ensure!(
+                        self.verification_sources(&pair[1]).any(|r| r == &pair[0]),
+                        "unsupported verification route hop {} -> {}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            }
             if let Some(rejection) = &v.rejection {
                 ensure!(
                     (1..=125).contains(&rejection.exit_code),
@@ -253,6 +277,11 @@ impl Policy {
                 ("snapshot", &v.snapshot),
             ]
             .into_iter()
+            .chain(
+                v.routes
+                    .iter()
+                    .map(|route| ("route assertion", &route.assertion)),
+            )
             .chain(
                 v.rejection
                     .iter()

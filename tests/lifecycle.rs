@@ -128,6 +128,87 @@ fn expect_failure(output: Output, message: &str) {
 }
 
 #[test]
+fn verifies_tagged_route_on_one_store_and_still_requires_direct_rejection() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    for version in ["1.0.0", "1.1.0", "1.2.0"] {
+        fs::write(root.join("version"), version).unwrap();
+        fs::write(root.join("write.sh"), format!("echo {version} > \"$GOLDFISH_WORK_DIR/origin\"\ncp \"$GOLDFISH_WORK_DIR/origin\" \"$GOLDFISH_WORK_DIR/version\"\n")).unwrap();
+        // Each release accepts only its predecessor and its own already-upgraded state.
+        fs::write(
+            root.join("upgrade.sh"),
+            r#"set -eu
+data=$GOLDFISH_WORK_DIR/version
+case "$(cat "$data"):$(cat version)" in
+    1.0.0:1.1.0|1.1.0:1.2.0|1.2.0:1.3.0) cat version > "$data" ;;
+    1.1.0:1.1.0|1.2.0:1.2.0|1.3.0:1.3.0) ;;
+    *) echo unsupported >&2; exit 42 ;;
+esac
+"#,
+        )
+        .unwrap();
+        commit(root);
+        git(root, &["tag", &format!("v{version}")]);
+    }
+    fs::write(root.join("version"), "1.3.0").unwrap();
+    let config = r#"
+[verification]
+prepare = ['sh', '-c', 'sh "$GOLDFISH_SOURCE_DIR/write.sh"']
+upgrade = ['sh', 'upgrade.sh']
+snapshot = ['sh', '-c', 'cat "$GOLDFISH_WORK_DIR/version" "$GOLDFISH_WORK_DIR/origin"']
+[verification.rejection]
+exit_code = 42
+diagnostic = 'unsupported'
+snapshot = ['sh', '-c', 'cat "$GOLDFISH_WORK_DIR/version" "$GOLDFISH_WORK_DIR/origin"']
+[[verification.routes]]
+releases = ['1.0','1.1','1.2','1.3']
+assertion = ['sh', '-c', 'test "$(cat "$GOLDFISH_WORK_DIR/version")" = "$GOLDFISH_TARGET" && grep -qxF 1.0.0 "$GOLDFISH_WORK_DIR/origin" && echo "$GOLDFISH_TARGET" >> assertions']
+"#;
+    fs::write(
+        root.join("goldfish.toml"),
+        format!(
+            "releases = ['1.0','1.1','1.2']\n{}{config}",
+            BASE.replace("window = 2", "window = 1")
+        ),
+    )
+    .unwrap();
+    let verify = ["verify", "--target", "1.3"];
+    let output = expect_success(goldfish(root, &verify));
+    assert!(output.contains("Verified rejection of 1.0.0 -> 1.3.0"));
+    assert_eq!(
+        fs::read_to_string(root.join("assertions")).unwrap(),
+        "1.1.0\n1.1.0\n1.2.0\n1.2.0\n1.3.0\n1.3.0\n"
+    );
+
+    // Break only the intermediate tag. Direct upgrades still exercise healthy code.
+    let upgrade = fs::read_to_string(root.join("upgrade.sh")).unwrap();
+    git(root, &["restore", "--source=v1.1.0", "write.sh", "version"]);
+    fs::write(root.join("upgrade.sh"), "exit 0\n").unwrap();
+    commit(root);
+    git(root, &["tag", "-f", "v1.1.0"]);
+    fs::write(root.join("version"), "1.3.0").unwrap();
+    fs::write(root.join("upgrade.sh"), &upgrade).unwrap();
+    expect_failure(
+        goldfish(root, &verify),
+        "1.0.0 -> 1.1.0, route assertion failed",
+    );
+
+    fs::write(
+        root.join("upgrade.sh"),
+        upgrade.replace(
+            "echo unsupported",
+            "echo changed > \"$data\"; echo unsupported",
+        ),
+    )
+    .unwrap();
+    expect_failure(
+        goldfish(root, &verify),
+        "rejected upgrade changed stored data",
+    );
+}
+
+#[test]
 fn verifies_introduction_skipped_upgrades_and_retirement() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
