@@ -28,7 +28,7 @@ Each `[[change]]` records a unique ID, a kind, a reason, the release that introd
 After removing a fallback and its markers, run `goldfish retire <id> --target <version>` to update the existing declaration. Supply `--evidence <https-url>` for external-consumer sign-off if it is not already recorded. Run `goldfish check --target <version> --base <base-commit>` to check the removal and run any required verification.
 
 - **`persisted-data`:** The window no longer requires the fallback when none of the entry's upgrade sources are at or before `last_legacy_writer`. Remove the code and markers, keep the entry, and set `retired` to the target release. `check` runs verification on that checkout. Keep existing migrations, and consider whether backups or imports can bring back old data. Goldfish assumes in-place downgrades after eager migration aren't supported; restoring a pre-upgrade backup is a separate recovery path.
-- **`external-consumer`:** The window can prompt review. Retirement requires an HTTPS `retirement_evidence` link to maintainer sign-off, such as approval based on client contract tests or a completed deprecation period. Goldfish checks that the link is present; reviewers assess the evidence. App upgrade tests are not required for this kind of retirement.
+- **`external-consumer`:** Retirement requires an HTTPS `retirement_evidence` link to maintainer sign-off. By default, sign-off permits retirement even if a supported source still needs the fallback. Set `require_external_consumer_window = true` in `[compat]` to require both sign-off and a clear window: no source in the entry's window may be at or before `last_legacy_writer` at the recorded retirement release. This also applies to hand-edited and previously recorded retirements. Reviewers assess the evidence; app upgrade tests are not required.
 
 ### What `--base` protects
 
@@ -76,6 +76,22 @@ Goldfish prints the commit behind each source tag. `prepare` should run that che
 When a verification hook fails, Goldfish prints the source commit, target, failed hook, retained fixture path, and a Bash command to run that hook alone. The command uses the original repository root and the retained source checkout and data, so you can fix a missing dependency and retry an assertion without rerunning restore or upgrade. Replay uses the data as it was left by the failed run. It runs the hook directly; Goldfish's comparisons between snapshots are performed only during full verification. Successful fixtures are cleaned up automatically; delete retained fixtures when you finish debugging.
 
 Once a later release ships, the retired entry's assertions can be removed while the declaration stays. Test results apply to the fixtures and versions exercised; they don't demonstrate that production users have upgraded. See [`tests/lifecycle.rs`](tests/lifecycle.rs) and [`tests/fixtures/workflows.sh`](tests/fixtures/workflows.sh) for a runnable example (`nix flake check`).
+
+### Verifying a multi-hop route
+
+To test a specific sequence in addition to the direct paths, list its source, intermediate releases and final target in `goldfish.toml`:
+
+```toml
+[[verification.routes]]
+releases = ["1.1", "1.2", "1.3"]
+assertion = ["python3", "verify_upgrade.py", "assert-stored-format-for-target"]
+```
+
+Goldfish runs this route when verifying `1.3`. Every adjacent pair must be a supported direct hop under the policy, and every release before the target needs a published tag. If the route's starting release is excluded from direct upgrades to the final target, Goldfish also verifies its direct rejection on a separate fixture. Configuring a route doesn't widen upgrade windows or change retirement eligibility.
+
+`prepare` runs once for the route, using the starting tag's writer. All hops share that `GOLDFISH_WORK_DIR`. On each hop, `GOLDFISH_SOURCE` and `GOLDFISH_TARGET` identify the two ends; `GOLDFISH_SOURCE_DIR` and `GOLDFISH_TARGET_DIR` point to their checkouts. Goldfish runs the configured `upgrade` command **from the destination checkout**: each intermediate tag must contain the release's upgrade entry point at the configured relative path. The final hop uses the current working tree, including uncommitted changes.
+
+The route assertion and snapshot run from the current repository root. Make the assertion read the stored state and check the format expected for `GOLDFISH_TARGET`. On each hop Goldfish runs the assertion and snapshots the data, repeats the same upgrade and assertion, and compares snapshots before advancing. On the final hop it also runs the usual change assertions on both passes.
 
 ## CI and GitHub review issues
 

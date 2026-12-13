@@ -65,6 +65,8 @@ pub struct UpgradePolicy {
 pub struct CompatPolicy {
     pub require_marker: bool,
     pub require_eager_migration: bool,
+    #[serde(default)]
+    pub require_external_consumer_window: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, clap::ValueEnum, PartialEq)]
@@ -99,6 +101,15 @@ pub struct Verification {
     #[serde(default)]
     pub legacy_present: BTreeMap<String, Vec<String>>,
     pub rejection: Option<Rejection>,
+    #[serde(default)]
+    pub routes: Vec<VerificationRoute>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationRoute {
+    pub releases: Vec<Release>,
+    pub assertion: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -184,12 +195,16 @@ impl Policy {
                     retired > &change.introduced,
                     "{id}: retired must follow introduced"
                 );
-                match change.kind {
-                    ChangeKind::PersistedData => ensure!(
+                if change.kind == ChangeKind::PersistedData
+                    || self.compat.require_external_consumer_window
+                {
+                    ensure!(
                         self.requiring_sources(change, retired).next().is_none(),
                         "{id}: cannot retire in {retired}; a supported source still needs the compatibility code"
-                    ),
-                    ChangeKind::ExternalConsumer => ensure!(
+                    );
+                }
+                if change.kind == ChangeKind::ExternalConsumer {
+                    ensure!(
                         change
                             .retirement_evidence
                             .as_deref()
@@ -199,7 +214,7 @@ impl Policy {
                                 })
                             }),
                         "{id}: external-consumer retirement requires a retirement_evidence HTTPS link"
-                    ),
+                    );
                 }
             }
             if change.kind == ChangeKind::PersistedData
@@ -236,6 +251,21 @@ impl Policy {
             }
         }
         if let Some(v) = &self.verification {
+            for route in &v.routes {
+                ensure!(
+                    route.releases.len() >= 3,
+                    "verification route needs a source, intermediate and target"
+                );
+                for pair in route.releases.windows(2) {
+                    self.validate_target(&pair[1])?;
+                    ensure!(
+                        self.verification_sources(&pair[1]).any(|r| r == &pair[0]),
+                        "unsupported verification route hop {} -> {}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            }
             if let Some(rejection) = &v.rejection {
                 ensure!(
                     (1..=125).contains(&rejection.exit_code),
@@ -253,6 +283,11 @@ impl Policy {
                 ("snapshot", &v.snapshot),
             ]
             .into_iter()
+            .chain(
+                v.routes
+                    .iter()
+                    .map(|route| ("route assertion", &route.assertion)),
+            )
             .chain(
                 v.rejection
                     .iter()
