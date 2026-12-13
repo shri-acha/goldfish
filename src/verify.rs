@@ -81,12 +81,7 @@ pub fn run(root: &Path, policy: &Policy, target: &Release, progress: &mut dyn Wr
     );
 
     for source in supported.iter().chain(&excluded) {
-        let mut fixture = Fixture::prepare(root, verification, source, target)?;
-        writeln!(
-            progress,
-            "Prepared {source} fixture from refs/tags/v{source} at {}",
-            fixture.commit
-        )?;
+        let mut fixture = Fixture::prepare(root, verification, source, target, progress)?;
         for (change, witness) in changes.iter().zip(&witnesses) {
             if witness == source {
                 fixture.checked(
@@ -131,24 +126,24 @@ pub fn run(root: &Path, policy: &Policy, target: &Release, progress: &mut dyn Wr
             continue;
         }
 
-        fixture.verify_hop(verification, &changes, None)?;
+        fixture.verify_hop(verification, &changes, None, progress)?;
     }
     for route in routes {
-        let mut fixture = Fixture::prepare(root, verification, &route.releases[0], target)?;
+        let mut fixture =
+            Fixture::prepare(root, verification, &route.releases[0], target, progress)?;
         for intermediate in &route.releases[1..route.releases.len() - 1] {
             fixture.target = intermediate;
             fixture.destination = fixture.work.path().join(format!("v{intermediate}"));
             let commit = checkout_tag(root, intermediate, &fixture.destination)?;
-            println!("Route intermediate v{intermediate} at {commit}");
-            fixture.verify_hop(verification, &[], Some(&route.assertion))?;
+            writeln!(progress, "Route intermediate v{intermediate} at {commit}")?;
+            fixture.verify_hop(verification, &[], Some(&route.assertion), progress)?;
             fixture.source = intermediate;
             fixture.checkout = fixture.destination.clone();
             fixture.commit = commit;
         }
-        writeln!(progress, "Verified {source} -> {target} (including retry)")?;
         fixture.target = target;
         fixture.destination = root.to_owned();
-        fixture.verify_hop(verification, &changes, Some(&route.assertion))?;
+        fixture.verify_hop(verification, &changes, Some(&route.assertion), progress)?;
     }
     Ok(())
 }
@@ -169,6 +164,7 @@ impl<'a> Fixture<'a> {
         verification: &Verification,
         source: &'a Release,
         target: &'a Release,
+        progress: &mut dyn Write,
     ) -> Result<Self> {
         let tmp = std::env::temp_dir()
             .canonicalize()
@@ -189,10 +185,11 @@ impl<'a> Fixture<'a> {
         };
         std::fs::create_dir(fixture.work.path().join("data"))?;
         fixture.checked("prepare", &verification.prepare)?;
-        println!(
+        writeln!(
+            progress,
             "Prepared {source} fixture from refs/tags/v{source} at {}",
             fixture.commit
-        );
+        )?;
         Ok(fixture)
     }
 
@@ -201,6 +198,7 @@ impl<'a> Fixture<'a> {
         verification: &Verification,
         changes: &[&Change],
         route_assertion: Option<&[String]>,
+        progress: &mut dyn Write,
     ) -> Result<()> {
         let mut pass = |upgrade, snapshot| -> Result<Vec<u8>> {
             self.checked(upgrade, &verification.upgrade)?;
@@ -224,10 +222,11 @@ impl<'a> Fixture<'a> {
                 anyhow!("snapshot changed after retrying upgrade"),
             ));
         }
-        println!(
+        writeln!(
+            progress,
             "Verified {} -> {} (including retry)",
             self.source, self.target
-        );
+        )?;
         Ok(())
     }
 

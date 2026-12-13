@@ -181,6 +181,14 @@ assertion = ['sh', '-c', 'test "$(cat "$GOLDFISH_WORK_DIR/version")" = "$GOLDFIS
         "1.1.0\n1.1.0\n1.2.0\n1.2.0\n1.3.0\n1.3.0\n"
     );
 
+    let output = goldfish(root, &["status", "--target", "1.3", "--verify", "--json"]);
+    assert!(output.status.success(), "{:?}", output);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["target"], "1.3.0");
+    let progress = String::from_utf8(output.stderr).unwrap();
+    assert!(progress.contains("Route intermediate v1.1.0"));
+    assert!(progress.contains("Verified 1.0.0 -> 1.1.0 (including retry)"));
+
     // Break only the intermediate tag. Direct upgrades still exercise healthy code.
     let upgrade = fs::read_to_string(root.join("upgrade.sh")).unwrap();
     git(root, &["restore", "--source=v1.1.0", "write.sh", "version"]);
