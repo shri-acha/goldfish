@@ -4,6 +4,10 @@
 
 Goldfish helps you remove temporary compatibility code without dropping support too early. Mark the code, record which release still needs it, and let CI check when it can come out.
 
+[![A goldfish swimming toward the open release gate](assets/goldfish-cover.jpg)](assets/goldfish-demo.mp4?raw=true)
+
+**[▶ Watch Goldfish in action · 53 seconds](assets/goldfish-demo.mp4?raw=true)**
+
 ## Try it
 
 With Nix flakes enabled, install Goldfish from this checkout with `nix profile install .`, or run `nix run . -- --help` to try it without installing. Try the example below in a separate Git repository.
