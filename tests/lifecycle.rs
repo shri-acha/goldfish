@@ -1059,3 +1059,223 @@ fi
     assert!(expect_success(issue_command(&publish)).contains("/issues/42"));
     assert!(expect_success(issue_command(&publish)).contains("issue already exists"));
 }
+
+const FORECAST_CHANGES: &str = r#"
+[[change]]
+id = "default-window"
+kind = "external-consumer"
+introduced = "1.2"
+last_legacy_writer = "1.1"
+reason = "Version 1.1 clients still send the old field."
+
+[[change]]
+id = "longer-window"
+kind = "external-consumer"
+introduced = "1.2"
+last_legacy_writer = "1.1"
+reason = "Version 1.1 exports are read for three releases."
+window = 3
+
+[[change]]
+id = "already-due"
+kind = "external-consumer"
+introduced = "1.1"
+last_legacy_writer = "1.0"
+reason = "Version 1.0 clients use the old header."
+window = 1
+
+[[change]]
+id = "retired-early"
+kind = "external-consumer"
+introduced = "1.1"
+last_legacy_writer = "1.0"
+reason = "Version 1.0 clients used the old route."
+retired = "1.2"
+retirement_evidence = "https://example.com/signoff"
+
+[[change]]
+id = "future-change"
+kind = "external-consumer"
+introduced = "1.4"
+last_legacy_writer = "1.2"
+reason = "Version 1.2 clients will keep the old enum."
+"#;
+
+fn forecast_json(root: &Path, args: &[&str]) -> serde_json::Value {
+    let mut full = vec!["forecast", "--json"];
+    full.extend(args);
+    serde_json::from_str(&expect_success(goldfish(root, &full))).unwrap()
+}
+
+/// Summarize JSON rows as "target +newly =remaining".
+fn forecast_rows(report: &serde_json::Value) -> Vec<String> {
+    report["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            format!(
+                "{} +{} ={}",
+                row["target"].as_str().unwrap(),
+                row["newly_eligible"].as_array().unwrap().len(),
+                row["remaining_required"].as_u64().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn forecast_projects_first_review_release_per_change() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write_policy(root, r#"["1.0", "1.1", "1.2"]"#, FORECAST_CHANGES, "");
+    assert_eq!(
+        forecast_json(root, &[]),
+        serde_json::json!({
+            "latest": "1.2.0",
+            "release_unit": "minor",
+            "already_due": ["already-due"],
+            "releases": [
+                {"target": "1.3.0", "newly_eligible": [], "remaining_required": 2},
+                {"target": "1.4.0", "newly_eligible": ["default-window"], "remaining_required": 2},
+                {"target": "1.5.0", "newly_eligible": ["longer-window", "future-change"],
+                    "remaining_required": 0},
+                {"target": "1.6.0", "newly_eligible": [], "remaining_required": 0}
+            ]
+        })
+    );
+    assert_eq!(
+        forecast_rows(&forecast_json(root, &["--next", "1"])),
+        ["1.3.0 +0 =2"]
+    );
+}
+
+#[test]
+fn forecast_text_lists_each_fallback_once_with_assumptions() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let change = FORECAST_CHANGES.split("\n[[change]]").nth(1).unwrap();
+    write_policy(
+        root,
+        r#"["1.1", "1.2"]"#,
+        &format!("\n[[change]]{change}"),
+        "",
+    );
+    let output = expect_success(goldfish(root, &["forecast"]));
+    let lines: Vec<Vec<&str>> = output
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        output.lines().next(),
+        Some("Forecast after 1.2.0 (minor releases, next 4)")
+    );
+    assert!(output.contains("Already due for removal review at 1.2.0: none\n"));
+    assert!(output.contains("RELEASE  NEWLY ELIGIBLE  REMAINING REQUIRED  IDS\n"));
+    assert_eq!(lines[3], ["1.3.0", "0", "1", "-"]);
+    assert_eq!(lines[4], ["1.4.0", "1", "0", "default-window"]);
+    assert_eq!(lines[5], ["1.5.0", "0", "0", "-"]);
+    assert_eq!(lines[6], ["1.6.0", "0", "0", "-"]);
+    assert_eq!(output.matches("default-window").count(), 1);
+    assert!(output.contains("under the current policy"));
+    assert!(output.contains("not sign-off or verification"));
+    assert!(output.contains("retirement evidence or a verified upgrade"));
+}
+
+#[test]
+fn forecast_respects_patch_units_skips_and_major_bridge() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let policy = |releases: &str, unit: &str, skips: bool, change: &str| {
+        fs::write(
+            root.join("goldfish.toml"),
+            format!(
+                "releases = {releases}\n[upgrade]\nwindow = 2\nrelease_unit = \"{unit}\"\n\
+                 allow_skipped_releases = {skips}\n[compat]\nrequire_marker = true\n\
+                 require_eager_migration = true\n[[change]]\nid = \"fallback\"\n\
+                 kind = \"external-consumer\"\nreason = \"Old clients.\"\n{change}"
+            ),
+        )
+        .unwrap();
+    };
+
+    policy(
+        r#"["1.0.0", "1.0.1"]"#,
+        "patch",
+        true,
+        "introduced = \"1.0.1\"\nlast_legacy_writer = \"1.0.0\"\n",
+    );
+    let report = forecast_json(root, &["--next", "3"]);
+    assert_eq!(report["release_unit"], "patch");
+    assert_eq!(
+        forecast_rows(&report),
+        ["1.0.2 +0 =1", "1.0.3 +1 =0", "1.0.4 +0 =0"]
+    );
+
+    // Without skipped releases only the immediately preceding release is a source.
+    policy(
+        r#"["1.1", "1.2"]"#,
+        "minor",
+        false,
+        "introduced = \"1.2\"\nlast_legacy_writer = \"1.1\"\nwindow = 3\n",
+    );
+    assert_eq!(
+        forecast_rows(&forecast_json(root, &["--next", "2"])),
+        ["1.3.0 +1 =0", "1.4.0 +0 =0"]
+    );
+
+    // The last 1.x release bridges into 2.x and occupies one window slot.
+    policy(
+        r#"["1.4", "2.0"]"#,
+        "minor",
+        true,
+        "introduced = \"2.0\"\nlast_legacy_writer = \"1.4\"\nwindow = 3\n",
+    );
+    assert_eq!(
+        forecast_rows(&forecast_json(root, &["--next", "3"])),
+        ["2.1.0 +0 =1", "2.2.0 +0 =1", "2.3.0 +1 =0"]
+    );
+}
+
+#[test]
+fn forecast_rejects_missing_history_bad_horizons_and_overflow() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write_policy(root, "[]", "", "");
+    expect_failure(goldfish(root, &["forecast"]), "no published releases");
+
+    write_policy(root, r#"["1.1"]"#, "", "");
+    for horizon in ["0", "101", "four"] {
+        expect_failure(goldfish(root, &["forecast", "--next", horizon]), "--next");
+    }
+    let report = forecast_json(root, &["--next", "100"]);
+    assert_eq!(report["releases"][99]["target"], "1.101.0");
+
+    write_policy(root, r#"["1.18446744073709551614"]"#, "", "");
+    let output = goldfish(root, &["forecast", "--next", "2", "--json"]);
+    assert!(output.stdout.is_empty());
+    expect_failure(output, "cannot forecast past 1.18446744073709551615.0");
+}
+
+#[test]
+fn forecast_is_read_only_without_git_markers_or_hooks() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    // No Git repository, markers or workflows.sh: any scan, check or hook would fail.
+    write_policy(root, r#"["1.1", "1.2"]"#, CHANGE, "");
+    let path = root.join("goldfish.toml");
+    let before = fs::read(&path).unwrap();
+    let report = forecast_json(root, &["--next", "2"]);
+    assert_eq!(forecast_rows(&report), ["1.3.0 +0 =1", "1.4.0 +1 =0"]);
+    assert_eq!(
+        report["releases"][1]["newly_eligible"],
+        serde_json::json!(["workflow-step"])
+    );
+    expect_success(goldfish(root, &["forecast"]));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let entries: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, ["goldfish.toml"]);
+}

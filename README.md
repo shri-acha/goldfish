@@ -81,6 +81,29 @@ This updates the existing `[[change]]` entry in `goldfish.toml`. Omit `--evidenc
 goldfish check --target 1.4
 ```
 
+### Forecast review windows
+
+Before `1.3` ships, ask when known fallbacks first become due for removal review over the next releases:
+
+```sh
+goldfish forecast --next 3
+```
+
+```text
+Forecast after 1.2.0 (minor releases, next 3)
+Already due for removal review at 1.2.0: none
+RELEASE  NEWLY ELIGIBLE  REMAINING REQUIRED  IDS
+1.3.0    0               1                   -
+1.4.0    1               0                   old-name-field
+1.5.0    0               0                   -
+Assumes each release ships in order under the current policy, with no new changes, retirements or policy edits.
+This is a projection, not sign-off or verification: retiring a fallback still needs retirement evidence or a verified upgrade.
+```
+
+Goldfish steps forward by the configured `release_unit` within the current major version, using each change's window, the skipped-release setting and the previous-major bridge, as `status` would at that release. Each ID appears once, in the release where it first becomes eligible. `REMAINING REQUIRED` counts introduced, unretired changes that a supported source still needs. `--next` accepts 1 to 100 (default 4); `--json` emits `latest`, `release_unit`, `already_due` and a `releases` array of `target`, `newly_eligible` and `remaining_required`.
+
+The forecast only reads `goldfish.toml`. It assumes the releases ship in order with no new changes or policy edits, and it is not sign-off or verification: retirement still needs evidence or a verified upgrade.
+
 ### Read a verification plan
 
 `goldfish status --target 2.2 --json` keeps the default direct upgrade releases in `sources`. The additional `verification.sources` array lists each supported fixture source and its `reasons`, newest first. For example, a default window of two might include `2.1` and `2.0`. A persisted-data change with a window of three can also include the last `1.x` release: its reasons identify the change and the previous-major bridge. The bridge occupies a window slot. Unsupported fixtures used to test rejection are outside this list.
