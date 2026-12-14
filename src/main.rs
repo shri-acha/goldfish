@@ -1,4 +1,5 @@
 mod add;
+mod forecast;
 #[cfg(feature = "github-issues")]
 mod github_issues;
 mod marker;
@@ -90,6 +91,15 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Project when fallbacks first become due for removal review in upcoming releases
+    Forecast {
+        /// Number of upcoming releases to project (1-100)
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=100))]
+        next: u8,
+        /// Emit a machine-readable forecast
+        #[arg(long)]
+        json: bool,
+    },
     /// Preview or open GitHub issues for fallbacks due for removal review
     #[cfg(feature = "github-issues")]
     Issues {
@@ -150,6 +160,9 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     let policy = repository::load(&root)?;
+    if let Action::Forecast { next, json } = cli.command {
+        return forecast::run(policy, next.into(), json);
+    }
     let target = match &cli.command {
         Action::Check { target, .. }
         | Action::Verify { target }
@@ -171,7 +184,8 @@ fn run(cli: Cli) -> Result<()> {
         | Action::Add(_)
         | Action::Retire(_)
         | Action::Release { .. }
-        | Action::RemovalPrs { .. } => unreachable!(),
+        | Action::RemovalPrs { .. }
+        | Action::Forecast { .. } => unreachable!(),
     };
     policy.validate_current_target(target)?;
     match &cli.command {
@@ -203,7 +217,8 @@ fn run(cli: Cli) -> Result<()> {
         | Action::Add(_)
         | Action::Retire(_)
         | Action::Release { .. }
-        | Action::RemovalPrs { .. } => unreachable!(),
+        | Action::RemovalPrs { .. }
+        | Action::Forecast { .. } => unreachable!(),
     }
     Ok(())
 }

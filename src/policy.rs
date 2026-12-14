@@ -32,6 +32,23 @@ impl FromStr for Release {
     }
 }
 
+impl Release {
+    /// The next release of this unit in the same major line, or `None` on overflow.
+    pub fn next(&self, unit: ReleaseUnit) -> Option<Self> {
+        let Version {
+            major,
+            minor,
+            patch,
+            ..
+        } = self.0;
+        let (minor, patch) = match unit {
+            ReleaseUnit::Minor => (minor.checked_add(1)?, 0),
+            ReleaseUnit::Patch => (minor, patch.checked_add(1)?),
+        };
+        Some(Self(Version::new(major, minor, patch)))
+    }
+}
+
 impl fmt::Display for Release {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -45,7 +62,7 @@ impl<'de> Deserialize<'de> for Release {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReleaseUnit {
     Minor,
@@ -431,6 +448,16 @@ impl Policy {
         &change.introduced <= target
             && change.retired.is_none()
             && self.requiring_sources(change, target).next().is_none()
+    }
+
+    /// Whether an introduced change that is not retired by `target` still has a requiring source.
+    pub fn still_required(&self, change: &Change, target: &Release) -> bool {
+        &change.introduced <= target
+            && change
+                .retired
+                .as_ref()
+                .is_none_or(|retired| retired > target)
+            && self.requiring_sources(change, target).next().is_some()
     }
 
     pub fn data_changes<'a>(&'a self, target: &'a Release) -> impl Iterator<Item = &'a Change> {
