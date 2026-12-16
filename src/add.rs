@@ -36,19 +36,21 @@ pub struct Add {
 
 impl Add {
     pub fn run(self, root: &Path) -> Result<()> {
-        let change = Change {
-            id: self.id,
-            introduced: self.introduced,
-            kind: self.kind,
-            last_legacy_writer: self.last_legacy_writer,
-            reason: self.reason,
-            window: self.window,
-            migration: self.migration,
-            retired: None,
-            retirement_evidence: None,
-        };
         let mut placement = None;
         repository::edit_policy(root, |mut text| {
+            // Verification hooks may already refer to the change being added.
+            let policy: Policy = toml::from_str(&text).context("invalid Goldfish policy")?;
+            let change = Change {
+                id: self.id.clone(),
+                introduced: policy.release_line(&self.introduced),
+                kind: self.kind,
+                last_legacy_writer: policy.release_line(&self.last_legacy_writer),
+                reason: self.reason,
+                window: self.window,
+                migration: self.migration,
+                retired: None,
+                retirement_evidence: None,
+            };
             let declaration = toml::to_string(&change)?;
             let document = Document::parse(text.as_str())?;
             let preview = if let Some(changes) = document.get("change").and_then(Item::as_array) {
@@ -97,14 +99,14 @@ impl Add {
         if let Some((at, placement)) = placement {
             placement.apply(root).with_context(|| format!(
                 "registered {} in goldfish.toml, but could not place the marker; add goldfish:compat {} in a comment above the fallback at {}",
-                change.id, change.id, at
+                self.id, self.id, at
             ))?;
-            println!("Registered {} and marked the fallback at {}", change.id, at);
+            println!("Registered {} and marked the fallback at {}", self.id, at);
             return Ok(());
         }
         println!(
             "Registered {}. Place this marker in a comment above the fallback:\ngoldfish:compat {}",
-            change.id, change.id
+            self.id, self.id
         );
         Ok(())
     }

@@ -19,16 +19,17 @@ impl FromStr for Release {
 
     fn from_str(value: &str) -> Result<Self> {
         let value = value.strip_prefix('v').unwrap_or(value);
-        let version = if value.split('.').count() == 2 {
+        let version = if !value.contains(['-', '+']) && value.split('.').count() == 2 {
             Version::parse(&format!("{value}.0"))?
         } else {
             Version::parse(value)?
         };
-        ensure!(
-            version.pre.is_empty() && version.build.is_empty(),
-            "expected a stable release"
-        );
-        Ok(Self(version))
+        ensure!(version.pre.is_empty(), "expected a stable release");
+        Ok(Self(Version::new(
+            version.major,
+            version.minor,
+            version.patch,
+        )))
     }
 }
 
@@ -168,6 +169,14 @@ impl Policy {
         let policy: Self = toml::from_str(text).context("invalid Goldfish policy")?;
         policy.validate()?;
         Ok(policy)
+    }
+
+    /// Map an input version to the compatibility release tracked by this policy.
+    pub fn release_line(&self, release: &Release) -> Release {
+        match self.upgrade.release_unit {
+            ReleaseUnit::Minor => Release(Version::new(release.0.major, release.0.minor, 0)),
+            ReleaseUnit::Patch => release.clone(),
+        }
     }
 
     fn validate_unit(&self, release: &Release) -> Result<()> {

@@ -128,6 +128,7 @@ def main(binary, target, branch=None):
         run(root, 'git', 'clone', '--quiet', '--no-hardlinks', '--no-checkout', root, work)
         run(work, 'git', 'checkout', '--quiet', '--detach', base)
         queue = json.loads(run(work, binary, 'status', '--target', target, '--review-only', '--json'))
+        target = queue['target']
         if not queue['changes']:
             print(f'No fallbacks are due for removal review at {target}.')
         for candidate in queue['changes']:

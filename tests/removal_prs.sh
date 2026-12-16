@@ -41,7 +41,7 @@ def f():
 EOF
 git add . && git commit -qm fixture
 "$goldfish" removal-prs --target 1.3 | grep 'No fallbacks'
-"$goldfish" removal-prs --target 1.4 >"$tmp/preview"
+"$goldfish" removal-prs --target 1.4.2+42 >"$tmp/preview"
 grep '^-    if legacy():' "$tmp/preview"
 grep '^+retired = "1.4.0"' "$tmp/preview"
 test -z "$(git status --porcelain)"
