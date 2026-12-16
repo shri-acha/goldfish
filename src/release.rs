@@ -12,16 +12,17 @@ struct ReleaseHistory {
     releases: Spanned<Vec<Spanned<String>>>,
 }
 
-pub fn record(root: &Path, version: &Release) -> Result<()> {
+pub fn record(root: &Path, mut version: Release) -> Result<()> {
     let updated = repository::edit_policy(root, |mut text| {
         let policy = Policy::parse(&text)?;
-        policy.validate_target(version)?;
-        if policy.releases.contains(version) {
+        version = policy.release_line(&version);
+        policy.validate_target(&version)?;
+        if policy.releases.contains(&version) {
             return Ok(None);
         }
 
         let history: ReleaseHistory = toml::from_str(&text)?;
-        append(&mut text, &history.releases, version);
+        append(&mut text, &history.releases, &version);
         Policy::parse(&text).with_context(|| format!("record release {version}"))?;
         Ok(Some(text))
     })?;

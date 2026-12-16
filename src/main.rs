@@ -61,7 +61,7 @@ enum Action {
     Retire(retire::Retire),
     /// Append a published release to goldfish.toml
     Release {
-        /// Published stable version (for example, 1.2 or v1.2.0)
+        /// Published stable version (for example, 1.2 or v1.2.3+42)
         version: Release,
     },
     /// Check source markers and verify introductions and retirements due in this release
@@ -133,7 +133,7 @@ fn run(cli: Cli) -> Result<()> {
         return args.run(&root);
     }
     if let Action::Release { version } = cli.command {
-        return release::record(&root, &version);
+        return release::record(&root, version);
     }
     if let Action::RemovalPrs {
         target,
@@ -163,19 +163,19 @@ fn run(cli: Cli) -> Result<()> {
     if let Action::Forecast { next, json } = cli.command {
         return forecast::run(policy, next.into(), json);
     }
-    let target = match &cli.command {
+    let target = &match &cli.command {
         Action::Check { target, .. }
         | Action::Verify { target }
-        | Action::Status { target, .. } => target,
+        | Action::Status { target, .. } => policy.release_line(target),
         #[cfg(feature = "github-issues")]
         Action::Issues { target, .. } => {
             let latest = policy
                 .releases
                 .last()
                 .context("no published releases in goldfish.toml")?;
-            let target = target.as_ref().unwrap_or(latest);
+            let target = policy.release_line(target.as_ref().unwrap_or(latest));
             ensure!(
-                policy.releases.contains(target),
+                policy.releases.contains(&target),
                 "{target} is not listed as a published release in goldfish.toml"
             );
             target

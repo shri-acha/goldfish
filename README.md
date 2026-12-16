@@ -28,6 +28,8 @@ goldfish init
 goldfish release 1.1
 ```
 
+You can pass the version straight from your build, for example `goldfish release 1.1.3+42`. The starter minor policy records it as `1.1.0`. A patch policy would record `1.1.3`; changing only `+42` never adds a release.
+
 Run `goldfish add` to register the change and insert its marker above line 1 of `app.py`:
 
 ```sh

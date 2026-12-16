@@ -22,11 +22,12 @@ impl Retire {
     pub fn run(self, root: &Path) -> Result<()> {
         let Self {
             id,
-            target,
+            mut target,
             evidence,
         } = self;
         let updated = repository::edit_policy(root, |text| {
             let policy = Policy::parse(&text)?;
+            target = policy.release_line(&target);
             policy.validate_current_target(&target)?;
             let (index, change) = policy
                 .changes

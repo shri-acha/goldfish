@@ -938,7 +938,7 @@ fn release_appends_to_the_history_and_leaves_other_policy_text_intact() {
 
     expect_success(goldfish(root, &["release", "v1.1.0"]));
     expect_failure(goldfish(root, &["release", "1.2"]), "release history");
-    expect_failure(goldfish(root, &["release", "1.3.1"]), "not a minor release");
+    expect_success(goldfish(root, &["release", "1.3.1"]));
     assert_eq!(fs::read_to_string(&path).unwrap(), updated);
 
     expect_success(goldfish(
@@ -961,6 +961,56 @@ fn release_appends_to_the_history_and_leaves_other_policy_text_intact() {
     assert_eq!(fs::read_to_string(&path).unwrap(), with_change);
     expect_success(goldfish(root, &["release", "1.4"]));
     expect_success(goldfish(root, &["release", "1.5"]));
+}
+
+#[test]
+fn stable_build_metadata_does_not_create_compatibility_releases() {
+    for (unit, first, after_patch) in [
+        ("minor", r#"["1.2.0"]"#, r#"["1.2.0"]"#),
+        ("patch", r#"["1.2.3"]"#, r#"["1.2.3", "1.2.4"]"#),
+    ] {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let path = root.join("goldfish.toml");
+        expect_success(goldfish(root, &["init"]));
+        let starter = fs::read_to_string(&path).unwrap().replace(
+            "release_unit = \"minor\"",
+            &format!("release_unit = \"{unit}\""),
+        );
+        fs::write(&path, &starter).unwrap();
+
+        expect_success(goldfish(root, &["release", "v1.2.3+ci.42"]));
+        expect_success(goldfish(root, &["release", "1.2.3+43"]));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            starter.replace("[]", first)
+        );
+
+        expect_success(goldfish(root, &["release", "1.2.4+44"]));
+        expect_failure(
+            goldfish(root, &["release", "1.3.0-rc.1+45"]),
+            "expected a stable release",
+        );
+        expect_failure(goldfish(root, &["release", "1.3.0+"]), "invalid value");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            starter.replace("[]", after_patch)
+        );
+
+        let plain = expect_success(goldfish(root, &["status", "--target", "1.3", "--json"]));
+        let with_build = expect_success(goldfish(
+            root,
+            &["status", "--target", "1.3.0+45", "--json"],
+        ));
+        assert_eq!(plain, with_build);
+        if unit == "minor" {
+            let with_patch = expect_success(goldfish(
+                root,
+                &["status", "--target", "1.3.2+45", "--json"],
+            ));
+            assert_eq!(plain, with_patch);
+        }
+    }
 }
 
 #[cfg(feature = "github-issues")]
