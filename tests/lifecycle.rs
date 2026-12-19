@@ -128,6 +128,43 @@ fn expect_failure(output: Output, message: &str) {
 }
 
 #[test]
+fn diff_reports_working_tree_markers_and_policy_impact_without_enforcing_base() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write_policy(root, r#"["1.1", "1.2"]"#, EXTERNAL_CHANGE, "");
+    fs::write(root.join("old file.py"), "# goldfish:compat old-client\n").unwrap();
+    commit(root);
+    let args = ["diff", "--base", "HEAD", "--target", "1.3.2+42"];
+    assert!(expect_success(goldfish(root, &args)).contains("No compatibility changes"));
+    fs::remove_file(root.join("old file.py")).unwrap();
+    fs::write(root.join("new.py"), "\n# goldfish:compat new-client\n").unwrap();
+    let new = EXTERNAL_CHANGE
+        .replace("old-client", "new-client")
+        .replace("1.2", "1.3")
+        .replace("1.1", "1.2");
+    let config = format!("releases = [\"1.1\", \"1.2\"]\n{BASE}{EXTERNAL_CHANGE}retired = \"1.3\"\nretirement_evidence = \"https://example.com/approval\"\n{new}").replace("window = 2", "window = 1");
+    fs::write(root.join("goldfish.toml"), config).unwrap();
+    let report = expect_success(goldfish(root, &args));
+    for line in [
+        "upgrade.window: 2 -> 1",
+        "Retired old-client in 1.3.0",
+        "https://example.com/approval",
+        "Added new-client",
+        "new-client required by: none -> 1.2.0",
+        "- marker old-client at old file.py:1",
+        "+ marker new-client at new.py:2",
+        "Direct upgrade sources: 1.2.0, 1.1.0 -> 1.2.0",
+    ] {
+        assert!(report.contains(line), "{report}");
+    }
+    expect_failure(
+        goldfish(root, &["diff", "--base", "not-a-commit", "--target", "1.3"]),
+        "rev-parse",
+    );
+}
+
+#[test]
 fn doctor_checks_supported_and_rejected_tags_without_executing_hooks() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
@@ -166,6 +203,22 @@ fn doctor_checks_supported_and_rejected_tags_without_executing_hooks() {
     write_policy(root, releases, "", "");
     fs::remove_file(root.join("workflows.sh")).unwrap();
     assert!(expect_success(goldfish(root, &["doctor"])).contains("Ready for 1.3.0"));
+}
+
+#[test]
+fn diff_reports_rejection_sources_without_running_hooks() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write_policy(root, r#"["1.1", "1.2", "1.3"]"#, CHANGE, "");
+    commit(root);
+    assert!(
+        expect_success(goldfish(
+            root,
+            &["diff", "--base", "HEAD", "--target", "1.4"]
+        ))
+        .contains("Rejections: 1.1.0 -> 1.1.0")
+    );
 }
 
 #[test]
