@@ -438,12 +438,20 @@ impl Policy {
         reasons
     }
 
-    pub fn requiring_sources<'a>(
+    pub fn change_sources<'a>(
         &'a self,
         change: &'a Change,
         target: &'a Release,
     ) -> impl Iterator<Item = &'a Release> {
         self.sources_in_window(target, self.window_for(change))
+    }
+
+    pub fn requiring_sources<'a>(
+        &'a self,
+        change: &'a Change,
+        target: &'a Release,
+    ) -> impl Iterator<Item = &'a Release> {
+        self.change_sources(change, target)
             .filter(move |source| *source <= &change.last_legacy_writer)
     }
 

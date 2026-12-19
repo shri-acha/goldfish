@@ -83,6 +83,12 @@ This updates the existing `[[change]]` entry in `goldfish.toml`. Omit `--evidenc
 goldfish check --target 1.4
 ```
 
+### Explain a single fallback
+
+Before `1.3` ships, run `goldfish explain old-name-field --target 1.3`. It shows the recorded reason, the effective support window, and which published releases still require the fallback. In this example `1.1.0` still needs it, and Goldfish projects review at `1.4.0`. External consumers need maintainer sign-off; persisted data needs upgrade verification.
+
+Add `--json` for structured output. `projected_review` is the target itself if the change is already due, or the first eligible release at or after the target in a simulation of up to 100 sequential releases from the latest published release, within its major version. It is `null` if no release matches or retirement is already recorded. `explain` reads only `goldfish.toml`.
+
 ### Forecast review windows
 
 Before `1.3` ships, ask when known fallbacks first become due for removal review over the next releases:
