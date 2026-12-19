@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use goldfish::policy::{Policy, Release};
+use goldfish::policy::{ChangeKind, Policy, Release};
 use toml_edit::{DocumentMut, Item, value};
 
 use crate::repository;
@@ -16,16 +16,17 @@ pub struct Retire {
     /// HTTPS sign-off link for an external consumer, if not already recorded
     #[arg(long)]
     evidence: Option<String>,
+    /// Assess retirement and preview the edit without writing the policy
+    #[arg(long)]
+    dry_run: bool,
 }
 
 impl Retire {
     pub fn run(self, root: &Path) -> Result<()> {
-        let Self {
-            id,
-            mut target,
-            evidence,
-        } = self;
-        let updated = repository::edit_policy(root, |text| {
+        let id = &self.id;
+        let evidence = &self.evidence;
+        let mut target = self.target;
+        let mut assess = |text: String| -> Result<Option<String>> {
             let policy = Policy::parse(&text)?;
             target = policy.release_line(&target);
             policy.validate_current_target(&target)?;
@@ -33,15 +34,41 @@ impl Retire {
                 .changes
                 .iter()
                 .enumerate()
-                .find(|(_, change)| change.id == id)
+                .find(|(_, change)| &change.id == id)
                 .with_context(|| format!("unknown compatibility change: {id}"))?;
+            if self.dry_run {
+                println!("Retirement assessment: {id} at {target}");
+                let sources: Vec<_> = policy
+                    .requiring_sources(change, &target)
+                    .map(ToString::to_string)
+                    .collect();
+                if sources.is_empty() {
+                    println!("Support window has cleared.");
+                } else {
+                    println!("Still required by: {}", sources.join(", "));
+                }
+                if change.kind == ChangeKind::ExternalConsumer {
+                    if !sources.is_empty() && !policy.compat.require_external_consumer_window {
+                        println!("Sign-off permits early retirement under this policy.");
+                    }
+                    println!(
+                        "Sign-off evidence: {}",
+                        evidence
+                            .as_ref()
+                            .or(change.retirement_evidence.as_ref())
+                            .map_or("missing", String::as_str)
+                    );
+                } else {
+                    println!("Upgrade verification required by check; no hooks run.");
+                }
+            }
             if let Some(retired) = &change.retired {
                 ensure!(retired == &target, "{id}: already retired in {retired}");
                 ensure!(
-                    evidence.is_none() || evidence == change.retirement_evidence,
+                    evidence.is_none() || evidence == &change.retirement_evidence,
                     "{id}: recorded retirement evidence cannot be changed"
                 );
-                repository::check_retired_marker(&id, &repository::scan(root)?)?;
+                repository::check_retired_marker(id, &repository::scan(root)?)?;
                 return Ok(None);
             }
 
@@ -52,7 +79,7 @@ impl Retire {
                 .and_then(Item::as_table_like_mut)
                 .with_context(|| format!("could not locate {id} in goldfish.toml"))?;
             entry.insert("retired", value(target.to_string()));
-            if let Some(evidence) = &evidence
+            if let Some(evidence) = evidence
                 && change.retirement_evidence.as_ref() != Some(evidence)
             {
                 let mut link = toml_edit::Value::from(evidence.as_str());
@@ -67,10 +94,45 @@ impl Retire {
                 }
             }
             let updated = document.to_string();
-            Policy::parse(&updated).with_context(|| format!("retire {id} in {target}"))?;
-            repository::check_retired_marker(&id, &repository::scan(root)?)?;
+            let validation =
+                Policy::parse(&updated).with_context(|| format!("retire {id} in {target}"));
+            if self.dry_run {
+                println!("Would set retired = \"{target}\"");
+                if let Some(link) = evidence {
+                    println!(
+                        "Would set retirement_evidence = {}",
+                        toml_edit::Value::from(link.as_str())
+                    );
+                }
+            }
+            if self.dry_run
+                && let Err(error) = &validation
+                && let Some(markers) = repository::scan(root)?.get(id)
+            {
+                let locations = markers
+                    .iter()
+                    .map(|m| m.location.as_str())
+                    .collect::<Vec<_>>();
+                anyhow::bail!(
+                    "{error:#}\n{id}: markers remain at {}",
+                    locations.join(", ")
+                );
+            }
+            validation?;
+            repository::check_retired_marker(id, &repository::scan(root)?)?;
             Ok(Some(updated))
-        })?;
+        };
+        if self.dry_run {
+            let text = std::fs::read_to_string(root.join(repository::CONFIG))
+                .context("read goldfish.toml")?;
+            if assess(text)?.is_some() {
+                println!("Ready to record retirement. No files changed.");
+            } else {
+                println!("{id} already retired in {target}. No files changed.");
+            }
+            return Ok(());
+        }
+        let updated = repository::edit_policy(root, assess)?;
         if updated {
             println!("Recorded retirement of {id} in {target} in goldfish.toml");
         } else {
