@@ -83,6 +83,17 @@ This updates the existing `[[change]]` entry in `goldfish.toml`. Omit `--evidenc
 goldfish check --target 1.4
 ```
 
+### Preview retirement
+
+To preview retirement before removing the fallback, run:
+
+```sh
+goldfish retire old-name-field --target 1.4 --dry-run \
+  --evidence https://github.com/owner/repo/pull/88
+```
+
+The preview shows the support window, evidence or verification requirements, proposed edits and remaining marker locations. It leaves files untouched and exits unsuccessfully when blocked. Run `check` after recording the retirement to perform any required verification.
+
 ### Explain a single fallback
 
 Before `1.3` ships, run `goldfish explain old-name-field --target 1.3`. It shows the recorded reason, the effective support window, and which published releases still require the fallback. In this example `1.1.0` still needs it, and Goldfish projects review at `1.4.0`. External consumers need maintainer sign-off; persisted data needs upgrade verification.

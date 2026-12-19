@@ -403,6 +403,33 @@ reason = "Old clients send the retired request format."
 "#;
 
 #[test]
+fn retirement_preview_reports_blockers_and_never_takes_the_policy_lock() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write_policy(root, r#"["1.1", "1.2"]"#, EXTERNAL_CHANGE, "");
+    let config = root.join("goldfish.toml");
+    let original = fs::read(&config).unwrap();
+    fs::write(root.join("goldfish.toml.lock"), "busy").unwrap();
+    fs::write(root.join("app.py"), "# goldfish:compat old-client\n").unwrap();
+    let mut args = vec!["retire", "old-client", "--target", "1.3", "--dry-run"];
+    let blocked = goldfish(root, &args);
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("app.py:1"));
+    expect_failure(blocked, "retirement_evidence HTTPS link");
+    args.extend(["--evidence", "https://example.com/signoff"]);
+    expect_failure(goldfish(root, &args), "app.py:1");
+    fs::remove_file(root.join("app.py")).unwrap();
+    let preview = expect_success(goldfish(root, &args));
+    assert!(preview.contains("Would set retired = \"1.3.0\""));
+    assert!(preview.contains("Sign-off permits early retirement"));
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(root.join("goldfish.toml.lock")).unwrap(),
+        "busy"
+    );
+}
+
+#[test]
 fn external_consumer_retires_with_signoff_instead_of_upgrade_fixtures() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
