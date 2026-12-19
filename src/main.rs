@@ -1,4 +1,5 @@
 mod add;
+mod diff;
 mod doctor;
 mod explain;
 mod forecast;
@@ -61,6 +62,13 @@ enum Action {
     Add(add::Add),
     /// Record the retirement of a compatibility change after removing its fallback
     Retire(retire::Retire),
+    /// Compare a commit's compatibility policy and markers with the working tree
+    Diff {
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        target: Release,
+    },
     /// Diagnose repository readiness without running verification hooks
     Doctor {
         /// Defaults to the latest published release
@@ -186,6 +194,7 @@ fn run(cli: Cli) -> Result<()> {
     }
     let target = &match &cli.command {
         Action::Check { target, .. }
+        | Action::Diff { target, .. }
         | Action::Verify { target }
         | Action::Status { target, .. }
         | Action::Explain { target, .. } => policy.release_line(target),
@@ -212,6 +221,10 @@ fn run(cli: Cli) -> Result<()> {
     };
     policy.validate_current_target(target)?;
     match &cli.command {
+        Action::Diff {
+            base,
+            target: requested,
+        } => diff::run(&root, base, &policy, requested)?,
         Action::Check { base, .. } => {
             if let Some(base) = base {
                 repository::compare_base(&root, base, &policy, target)?;

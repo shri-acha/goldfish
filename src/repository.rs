@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Seek, Write},
+    io::{BufRead, BufReader, Cursor, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -76,7 +76,7 @@ pub fn edit_policy(
     Ok(true)
 }
 
-pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) -> Result<()> {
+pub fn base_commit(root: &Path, base: &str) -> Result<String> {
     let oid = git(
         root,
         &[
@@ -86,7 +86,11 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
             &format!("{base}^{{commit}}"),
         ],
     )?;
-    let oid = std::str::from_utf8(&oid)?.trim();
+    Ok(std::str::from_utf8(&oid)?.trim().to_owned())
+}
+
+pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) -> Result<()> {
+    let oid = base_commit(root, base)?;
     let previous = git(root, &["show", &format!("{oid}:{CONFIG}")])?;
     // Compare the recorded declarations even if the base predates current validation rules.
     let previous: Policy =
@@ -254,7 +258,53 @@ pub fn scan(root: &Path) -> Result<Markers> {
     Ok(markers)
 }
 
-fn scan_file(file: &mut File, relative: &Path) -> Result<Option<Vec<(String, Marker)>>> {
+pub fn scan_commit(root: &Path, oid: &str) -> Result<Markers> {
+    // Narrow the blob reads with Git, then apply the same text and marker rules as scan().
+    let output = Command::new("git")
+        .current_dir(root)
+        .args([
+            "grep",
+            "--no-textconv",
+            "-alzF",
+            "goldfish:compat",
+            oid,
+            "--",
+        ])
+        .output()
+        .context("run git grep")?;
+    ensure!(
+        output.status.success() || output.status.code() == Some(1),
+        "git grep: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut markers = Markers::new();
+    for spec in output.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let path = git_path(
+            spec.strip_prefix(format!("{oid}:").as_bytes())
+                .context("unexpected git grep path")?,
+        )?;
+        if path == Path::new(CONFIG) {
+            continue;
+        }
+        let blob = Command::new("git")
+            .current_dir(root)
+            .args(["cat-file", "blob"])
+            .arg(git_path(spec)?)
+            .output()?;
+        ensure!(blob.status.success(), "read base blob {}", path.display());
+        if let Some(found) = scan_file(&mut Cursor::new(blob.stdout), &path)? {
+            for (id, marker) in found {
+                markers.entry(id).or_default().push(marker);
+            }
+        }
+    }
+    Ok(markers)
+}
+
+fn scan_file(
+    file: &mut (impl Read + Seek),
+    relative: &Path,
+) -> Result<Option<Vec<(String, Marker)>>> {
     // Validate before assembling lines: a binary file might have no newline at all.
     if !is_source_text(file)? {
         return Ok(None);
@@ -311,7 +361,7 @@ fn scan_file(file: &mut File, relative: &Path) -> Result<Option<Vec<(String, Mar
     Ok(Some(found))
 }
 
-fn is_source_text(file: &mut File) -> std::io::Result<bool> {
+fn is_source_text(file: &mut impl Read) -> std::io::Result<bool> {
     let mut buffer = [0; 8192];
     let mut carry = 0;
     loop {

@@ -123,6 +123,14 @@ Goldfish steps forward by the configured `release_unit` within the current major
 
 The forecast only reads `goldfish.toml`. It assumes the releases ship in order with no new changes or policy edits, and it is not sign-off or verification: retirement still needs evidence or a verified upgrade.
 
+### Review a PR
+
+```sh
+goldfish diff --base origin/main --target 1.4
+```
+
+`diff` compares the named commit with the working tree, including new files Git doesn't ignore. It reports declaration edits, policy changes, affected upgrade sources, marker locations and verification impact. A marker that moves appears as a removal and an addition. Both revisions need a valid policy. Differences are informational; keep running `check --base` to enforce the rules.
+
 ### Check repository readiness
 
 `goldfish doctor --target 1.4` checks policy and marker consistency. For projects with verification configured or required, it checks the verification configuration and local tags for supported sources, rejection tests and intermediate route releases. It doesn't fetch tags, run hooks or test whether commands are installed. Omit `--target` to use the latest published release. With no releases yet, specify a target for a full check. Readiness problems produce a nonzero exit status.

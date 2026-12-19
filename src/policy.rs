@@ -70,7 +70,7 @@ pub enum ReleaseUnit {
     Patch,
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct UpgradePolicy {
     pub window: usize,
@@ -78,7 +78,7 @@ pub struct UpgradePolicy {
     pub allow_skipped_releases: bool,
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CompatPolicy {
     pub require_marker: bool,
