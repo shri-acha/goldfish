@@ -1,4 +1,5 @@
 mod add;
+mod doctor;
 mod explain;
 mod forecast;
 #[cfg(feature = "github-issues")]
@@ -60,6 +61,12 @@ enum Action {
     Add(add::Add),
     /// Record the retirement of a compatibility change after removing its fallback
     Retire(retire::Retire),
+    /// Diagnose repository readiness without running verification hooks
+    Doctor {
+        /// Defaults to the latest published release
+        #[arg(long)]
+        target: Option<Release>,
+    },
     /// Append a published release to goldfish.toml
     Release {
         /// Published stable version (for example, 1.2 or v1.2.3+42)
@@ -171,6 +178,9 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     let policy = repository::load(&root)?;
+    if let Action::Doctor { target } = cli.command {
+        return doctor::run(&root, &policy, target);
+    }
     if let Action::Forecast { next, json } = cli.command {
         return forecast::run(policy, next.into(), json);
     }
@@ -193,6 +203,7 @@ fn run(cli: Cli) -> Result<()> {
             target
         }
         Action::Init
+        | Action::Doctor { .. }
         | Action::Add(_)
         | Action::Retire(_)
         | Action::Release { .. }
@@ -227,6 +238,7 @@ fn run(cli: Cli) -> Result<()> {
         #[cfg(feature = "github-issues")]
         Action::Issues { publish, .. } => github_issues::run(&root, &policy, target, *publish)?,
         Action::Init
+        | Action::Doctor { .. }
         | Action::Add(_)
         | Action::Retire(_)
         | Action::Release { .. }
