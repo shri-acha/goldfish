@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use goldfish::policy::{Policy, Release, ReleaseUnit};
 use serde::Serialize;
 
+pub const MAX_RELEASES: u8 = 100;
+
 #[derive(Serialize)]
 struct Row {
     target: Release,
@@ -15,6 +17,17 @@ struct Forecast {
     release_unit: ReleaseUnit,
     already_due: Vec<String>,
     releases: Vec<Row>,
+}
+
+/// Evaluate the next release before recording it in the simulated history.
+pub fn project_next<T>(
+    policy: &mut Policy,
+    evaluate: impl FnOnce(&Policy, Release) -> T,
+) -> Option<T> {
+    let target = policy.releases.last()?.next(policy.upgrade.release_unit)?;
+    let result = evaluate(policy, target.clone());
+    policy.releases.push(target);
+    Some(result)
 }
 
 /// Project review eligibility over the next releases without touching the repository.
@@ -33,28 +46,27 @@ fn project(mut policy: Policy, next: usize) -> Result<Forecast> {
     let mut releases = Vec::with_capacity(next);
     let mut previous = latest.clone();
     for _ in 0..next {
-        let target = previous
-            .next(unit)
-            .with_context(|| format!("cannot forecast past {previous}: version overflow"))?;
-        // Evaluate against the history before the target ships, then record it for the next step.
-        let mut newly = vec![false; policy.changes.len()];
-        let mut remaining_required = 0;
-        for (index, change) in policy.changes.iter().enumerate() {
-            if !reported[index] && policy.due_for_review(change, &target) {
-                newly[index] = true;
-                reported[index] = true;
+        let row = project_next(&mut policy, |policy, target| {
+            let mut newly = vec![false; policy.changes.len()];
+            let mut remaining_required = 0;
+            for (index, change) in policy.changes.iter().enumerate() {
+                if !reported[index] && policy.due_for_review(change, &target) {
+                    newly[index] = true;
+                    reported[index] = true;
+                }
+                if policy.still_required(change, &target) {
+                    remaining_required += 1;
+                }
             }
-            if policy.still_required(change, &target) {
-                remaining_required += 1;
+            Row {
+                target,
+                newly_eligible: ids(policy, &newly),
+                remaining_required,
             }
-        }
-        releases.push(Row {
-            target: target.clone(),
-            newly_eligible: ids(&policy, &newly),
-            remaining_required,
-        });
-        policy.releases.push(target.clone());
-        previous = target;
+        })
+        .with_context(|| format!("cannot forecast past {previous}: version overflow"))?;
+        previous = row.target.clone();
+        releases.push(row);
     }
     Ok(Forecast {
         latest,

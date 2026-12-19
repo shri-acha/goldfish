@@ -1329,3 +1329,131 @@ fn forecast_is_read_only_without_git_markers_or_hooks() {
         .collect();
     assert_eq!(entries, ["goldfish.toml"]);
 }
+
+#[test]
+fn explain_reports_lifecycle_states_and_matches_review_forecast() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write_policy(root, r#"["1.0", "1.1", "1.2"]"#, FORECAST_CHANGES, "");
+
+    let explain = |id, target| -> serde_json::Value {
+        serde_json::from_str(&expect_success(goldfish(
+            root,
+            &["explain", id, "--target", target, "--json"],
+        )))
+        .unwrap()
+    };
+    let required = explain("default-window", "v1.3.2+42");
+    assert_eq!(required["target"], "1.3.0");
+    assert_eq!(required["state"], "required");
+    assert_eq!(
+        required["reason"],
+        "Version 1.1 clients still send the old field."
+    );
+    assert_eq!(required["window"], 2);
+    assert_eq!(
+        required["supported_sources"],
+        serde_json::json!(["1.2.0", "1.1.0"])
+    );
+    assert_eq!(required["requiring_sources"], serde_json::json!(["1.1.0"]));
+    assert_eq!(required["sign_off_required"], true);
+    assert_eq!(required["window_required_for_retirement"], false);
+
+    let forecast = forecast_json(root, &["--next", "2"]);
+    let review = &forecast["releases"][1];
+    assert_eq!(
+        review["newly_eligible"],
+        serde_json::json!(["default-window"])
+    );
+    assert_eq!(required["projected_review"], review["target"]);
+    assert_eq!(explain("longer-window", "1.3")["projected_review"], "1.5.0");
+
+    let due = explain("already-due", "1.3");
+    let status: serde_json::Value = serde_json::from_str(&expect_success(goldfish(
+        root,
+        &["status", "--target", "1.3", "--review-only", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(due["state"], "review");
+    assert_eq!(due["state"], status["changes"][0]["state"]);
+    assert_eq!(due["id"], status["changes"][0]["id"]);
+    assert_eq!(due["projected_review"], "1.3.0");
+
+    let future = explain("future-change", "1.3");
+    assert_eq!(future["state"], "not-introduced");
+    assert_eq!(future["projected_review"], "1.5.0");
+    let retired = explain("retired-early", "1.2");
+    assert_eq!(retired["state"], "retired");
+    assert_eq!(retired["retired"], "1.2.0");
+    assert_eq!(
+        retired["retirement_evidence"],
+        "https://example.com/signoff"
+    );
+    assert!(retired["projected_review"].is_null());
+
+    expect_failure(
+        goldfish(root, &["explain", "missing", "--target", "1.3"]),
+        "unknown compatibility change: missing",
+    );
+    expect_failure(
+        goldfish(root, &["explain", "default-window", "--target", "1.1"]),
+        "predates the latest published release",
+    );
+}
+
+#[test]
+fn explain_is_read_only_and_respects_retirement_policy() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write_policy(root, r#"["1.1", "1.2"]"#, CHANGE, "");
+    let path = root.join("goldfish.toml");
+    let before = fs::read(&path).unwrap();
+    let output = expect_success(goldfish(
+        root,
+        &["explain", "workflow-step", "--target", "1.3"],
+    ));
+    for text in [
+        "Still required",
+        "Projected review:   1.4.0",
+        "Verify upgrades with the fallback removed",
+    ] {
+        assert!(output.contains(text), "missing {text:?} in {output}");
+    }
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+
+    let policy = format!("releases = [\"1.0.0\", \"1.0.1\"]\n{BASE}")
+        .replace("\"minor\"", "\"patch\"")
+        .replace(
+            "allow_skipped_releases = true",
+            "allow_skipped_releases = false",
+        );
+    fs::write(
+        &path,
+        format!(
+            r#"{policy}
+require_external_consumer_window = true
+
+[[change]]
+id = "fallback"
+kind = "external-consumer"
+introduced = "1.0.1"
+last_legacy_writer = "1.0.0"
+reason = "Old clients."
+window = 3
+"#
+        ),
+    )
+    .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&expect_success(goldfish(
+        root,
+        &["explain", "fallback", "--target", "1.0.1", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(report["release_unit"], "patch");
+    assert_eq!(report["window"], 3);
+    assert_eq!(report["allow_skipped_releases"], false);
+    assert_eq!(report["projected_review"], "1.0.2");
+    assert_eq!(report["window_required_for_retirement"], true);
+}

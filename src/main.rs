@@ -1,4 +1,5 @@
 mod add;
+mod explain;
 mod forecast;
 #[cfg(feature = "github-issues")]
 mod github_issues;
@@ -91,10 +92,20 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Explain why a compatibility change is still needed or can be reviewed
+    Explain {
+        /// ID of the registered compatibility change
+        id: String,
+        #[arg(long)]
+        target: Release,
+        /// Emit a machine-readable explanation
+        #[arg(long)]
+        json: bool,
+    },
     /// Project when fallbacks first become due for removal review in upcoming releases
     Forecast {
         /// Number of upcoming releases to project (1-100)
-        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=100))]
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=i64::from(forecast::MAX_RELEASES)))]
         next: u8,
         /// Emit a machine-readable forecast
         #[arg(long)]
@@ -166,7 +177,8 @@ fn run(cli: Cli) -> Result<()> {
     let target = &match &cli.command {
         Action::Check { target, .. }
         | Action::Verify { target }
-        | Action::Status { target, .. } => policy.release_line(target),
+        | Action::Status { target, .. }
+        | Action::Explain { target, .. } => policy.release_line(target),
         #[cfg(feature = "github-issues")]
         Action::Issues { target, .. } => {
             let latest = policy
@@ -211,6 +223,7 @@ fn run(cli: Cli) -> Result<()> {
             json,
             ..
         } => status(&root, &policy, target, *verify, *review_only, *json)?,
+        Action::Explain { id, json, .. } => explain::run(policy, id, target, *json)?,
         #[cfg(feature = "github-issues")]
         Action::Issues { publish, .. } => github_issues::run(&root, &policy, target, *publish)?,
         Action::Init
