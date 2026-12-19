@@ -7,35 +7,57 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use goldfish::policy::{Change, Policy, Release, Verification};
+use goldfish::policy::{Change, Policy, Release, Verification, VerificationRoute};
 
 use crate::repository::git;
 
-pub fn run(root: &Path, policy: &Policy, target: &Release, progress: &mut dyn Write) -> Result<()> {
-    let verification = policy
-        .verification
-        .as_ref()
-        .context("missing [verification] configuration")?;
+pub struct Plan<'a> {
+    pub supported: BTreeSet<&'a Release>,
+    pub excluded: BTreeSet<&'a Release>,
+    pub routes: Vec<&'a VerificationRoute>,
+    changes: Vec<&'a Change>,
+    witnesses: Vec<&'a Release>,
+}
+
+impl Plan<'_> {
+    pub fn validate<'a>(&self, policy: &'a Policy, target: &Release) -> Result<&'a Verification> {
+        let verification = policy
+            .verification
+            .as_ref()
+            .context("missing [verification] configuration")?;
+        for change in &self.changes {
+            let id = &change.id;
+            ensure!(
+                change
+                    .migration
+                    .as_ref()
+                    .is_some_and(|id| !id.trim().is_empty()),
+                "{id}: an eager migration ID is required"
+            );
+            ensure!(
+                verification.legacy_present.contains_key(id),
+                "{id}: a legacy_present assertion is required"
+            );
+            ensure!(
+                verification.assertions.contains_key(id),
+                "{id}: a verification assertion is required"
+            );
+        }
+        ensure!(
+            !self.supported.is_empty() || !self.excluded.is_empty(),
+            "no shipped source releases to verify for {target}"
+        );
+        ensure!(
+            self.excluded.is_empty() || verification.rejection.is_some(),
+            "missing [verification.rejection] configuration for excluded source releases"
+        );
+        Ok(verification)
+    }
+}
+
+pub fn plan<'a>(policy: &'a Policy, target: &'a Release) -> Plan<'a> {
     let supported: BTreeSet<_> = policy.verification_sources(target).collect();
     let changes: Vec<_> = policy.data_changes(target).collect();
-    for change in &changes {
-        let id = &change.id;
-        ensure!(
-            change
-                .migration
-                .as_ref()
-                .is_some_and(|id| !id.trim().is_empty()),
-            "{id}: an eager migration ID is required"
-        );
-        ensure!(
-            verification.legacy_present.contains_key(id),
-            "{id}: a legacy_present assertion is required"
-        );
-        ensure!(
-            verification.assertions.contains_key(id),
-            "{id}: a verification assertion is required"
-        );
-    }
     // Start with the last shipped legacy writer when it is supported, or when no
     // release can still exercise the legacy case on a supported path.
     let witnesses: Vec<_> = changes
@@ -61,24 +83,37 @@ pub fn run(root: &Path, policy: &Policy, target: &Release, progress: &mut dyn Wr
             .rev()
             .find(|source| *source < target && !supported.contains(source)),
     );
-    let routes = verification
-        .routes
+    let routes: Vec<_> = policy
+        .verification
         .iter()
-        .filter(|route| route.releases.last() == Some(target));
+        .flat_map(|verification| &verification.routes)
+        .filter(|route| route.releases.last() == Some(target))
+        .collect();
     excluded.extend(
         routes
-            .clone()
+            .iter()
             .map(|route| &route.releases[0])
             .filter(|source| !supported.contains(source)),
     );
-    ensure!(
-        !supported.is_empty() || !excluded.is_empty(),
-        "no shipped source releases to verify for {target}"
-    );
-    ensure!(
-        excluded.is_empty() || verification.rejection.is_some(),
-        "missing [verification.rejection] configuration for excluded source releases"
-    );
+    Plan {
+        supported,
+        excluded,
+        routes,
+        changes,
+        witnesses,
+    }
+}
+
+pub fn run(root: &Path, policy: &Policy, target: &Release, progress: &mut dyn Write) -> Result<()> {
+    let plan = plan(policy, target);
+    let verification = plan.validate(policy, target)?;
+    let Plan {
+        supported,
+        excluded,
+        routes,
+        changes,
+        witnesses,
+    } = plan;
 
     for source in supported.iter().chain(&excluded) {
         let mut fixture = Fixture::prepare(root, verification, source, target, progress)?;
@@ -308,14 +343,18 @@ impl<'a> Fixture<'a> {
     }
 }
 
-fn checkout_tag(root: &Path, release: &Release, checkout: &Path) -> Result<String> {
+pub fn resolve_tag(root: &Path, release: &Release) -> Result<String> {
     let tag = format!("refs/tags/v{release}");
     let bytes = git(
         root,
         &["rev-parse", "--verify", &format!("{tag}^{{commit}}")],
     )
     .with_context(|| format!("missing source tag v{release}; fetch release tags"))?;
-    let commit = std::str::from_utf8(&bytes)?.trim();
+    Ok(std::str::from_utf8(&bytes)?.trim().to_owned())
+}
+
+fn checkout_tag(root: &Path, release: &Release, checkout: &Path) -> Result<String> {
+    let commit = resolve_tag(root, release)?;
     // A disposable clone avoids leaving Git worktree registrations on interrupted runs.
     git(
         root,
@@ -329,8 +368,8 @@ fn checkout_tag(root: &Path, release: &Release, checkout: &Path) -> Result<Strin
             checkout.to_str().context("fixture path is not UTF-8")?,
         ],
     )?;
-    git(checkout, &["checkout", "--quiet", "--detach", commit])?;
-    Ok(commit.to_owned())
+    git(checkout, &["checkout", "--quiet", "--detach", &commit])?;
+    Ok(commit)
 }
 
 fn bash_quote(value: &OsStr) -> String {

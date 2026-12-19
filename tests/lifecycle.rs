@@ -128,6 +128,47 @@ fn expect_failure(output: Output, message: &str) {
 }
 
 #[test]
+fn doctor_checks_supported_and_rejected_tags_without_executing_hooks() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let args = ["doctor", "--target", "1.4"];
+    let releases = r#"["1.1", "1.2", "1.3"]"#;
+    let (start, rest) = CHANGE.split_once("[verification.rejection]").unwrap();
+    let (_, end) = rest.split_once("[verification.assertions]").unwrap();
+    write_policy(
+        root,
+        releases,
+        &format!("{start}[verification.assertions]{end}"),
+        "",
+    );
+    let output = goldfish(root, &args);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    for problem in [
+        "missing marker",
+        "missing [verification.rejection]",
+        "missing source tag v1.1.0",
+        "missing source tag v1.2.0",
+        "missing source tag v1.3.0",
+    ] {
+        assert!(errors.contains(problem), "{errors}");
+    }
+    tag_writers(root);
+    write_policy(root, releases, CHANGE, "");
+    fs::write(
+        root.join("workflows.sh"),
+        "# goldfish:compat workflow-step\ntouch ran-hook\nexit 1\n",
+    )
+    .unwrap();
+    assert!(expect_success(goldfish(root, &args)).contains("Ready for 1.4.0"));
+    assert!(!root.join("ran-hook").exists());
+    write_policy(root, releases, "", "");
+    fs::remove_file(root.join("workflows.sh")).unwrap();
+    assert!(expect_success(goldfish(root, &["doctor"])).contains("Ready for 1.3.0"));
+}
+
+#[test]
 fn verifies_tagged_route_on_one_store_and_still_requires_direct_rejection() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();

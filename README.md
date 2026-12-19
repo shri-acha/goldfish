@@ -123,6 +123,10 @@ Goldfish steps forward by the configured `release_unit` within the current major
 
 The forecast only reads `goldfish.toml`. It assumes the releases ship in order with no new changes or policy edits, and it is not sign-off or verification: retirement still needs evidence or a verified upgrade.
 
+### Check repository readiness
+
+`goldfish doctor --target 1.4` checks policy and marker consistency. For projects with verification configured or required, it checks the verification configuration and local tags for supported sources, rejection tests and intermediate route releases. It doesn't fetch tags, run hooks or test whether commands are installed. Omit `--target` to use the latest published release. With no releases yet, specify a target for a full check. Readiness problems produce a nonzero exit status.
+
 ### Read a verification plan
 
 `goldfish status --target 2.2 --json` keeps the default direct upgrade releases in `sources`. The additional `verification.sources` array lists each supported fixture source and its `reasons`, newest first. For example, a default window of two might include `2.1` and `2.0`. A persisted-data change with a window of three can also include the last `1.x` release: its reasons identify the change and the previous-major bridge. The bridge occupies a window slot. Unsupported fixtures used to test rejection are outside this list.
