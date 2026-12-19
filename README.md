@@ -125,3 +125,7 @@ See [Architecture and setup](ARCHITECTURE.md) for release windows, upgrade tests
 Run `nix develop` for the pinned Rust toolchain, Git, GitHub CLI, and Python environment for Piranha. Use `nix flake check` to run the same default-feature, all-feature, and Piranha tests as CI. `nix build` builds the CLI with its runtime dependencies; on Linux, `nix build .#release` builds the standalone binary used in release archives.
 
 `flake.lock` pins Nixpkgs, the Python wheels are pinned in `flake.nix`, and `Cargo.lock` pins Rust crates. Use `nix flake update` to refresh Nixpkgs and `nix develop -c cargo update` to update Rust crate versions.
+
+## License
+
+Goldfish is licensed under the [MIT License](LICENSE).
