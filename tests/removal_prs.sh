@@ -46,6 +46,22 @@ grep '^-    if legacy():' "$tmp/preview"
 grep '^+retired = "1.4.0"' "$tmp/preview"
 test -z "$(git status --porcelain)"
 
+# A planned date flows from the review queue through retirement and verification.
+sed 's/^window = 2$/window_days = 2/' goldfish.toml >policy.tmp
+cat >>policy.tmp <<'EOF'
+[release_dates]
+"1.1" = "2024-02-28"
+"1.2" = "2024-02-29"
+"1.3" = "2024-03-01"
+EOF
+mv policy.tmp goldfish.toml
+git add goldfish.toml && git commit -qm 'Track publication dates'
+"$goldfish" removal-prs --target 1.4 --as-of 2024-03-01 | grep 'No fallbacks'
+"$goldfish" removal-prs --target 1.4 --as-of 2024-03-02 >"$tmp/timed-preview"
+grep '^+retired = "1.4.0"' "$tmp/timed-preview"
+grep '^+"1.4.0" = "2024-03-02"' "$tmp/timed-preview"
+test -z "$(git status --porcelain)"
+
 git clone -q --bare . "$tmp/origin"
 git remote add origin "$tmp/origin"
 mkdir "$tmp/bin"

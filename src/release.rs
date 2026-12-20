@@ -1,9 +1,10 @@
 use std::path::Path;
 
-use anyhow::{Context, Result};
-use goldfish::policy::{Policy, Release};
+use anyhow::{Context, Result, ensure};
+use goldfish::policy::{Policy, Release, ReleaseDate};
 use serde::Deserialize;
 use toml::Spanned;
+use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::repository;
 
@@ -12,17 +13,47 @@ struct ReleaseHistory {
     releases: Spanned<Vec<Spanned<String>>>,
 }
 
-pub fn record(root: &Path, mut version: Release) -> Result<()> {
+pub fn record(root: &Path, mut version: Release, date: Option<ReleaseDate>) -> Result<()> {
     let updated = repository::edit_policy(root, |mut text| {
         let policy = Policy::parse(&text)?;
         version = policy.release_line(&version);
         policy.validate_target(&version)?;
-        if policy.releases.contains(&version) {
-            return Ok(None);
+        let published = policy.releases.contains(&version);
+        let existing_date = policy.release_dates.get(&version).copied();
+        if published {
+            if let Some(recorded) = existing_date {
+                ensure!(
+                    date.is_none_or(|date| date == recorded),
+                    "{version}: publication date is already recorded as {recorded}"
+                );
+            }
+            if date.is_none() || existing_date.is_some() {
+                return Ok(None);
+            }
         }
 
-        let history: ReleaseHistory = toml::from_str(&text)?;
-        append(&mut text, &history.releases, &version);
+        if !published {
+            let history: ReleaseHistory = toml::from_str(&text)?;
+            append(&mut text, &history.releases, &version);
+        }
+        let date = date.unwrap_or_else(ReleaseDate::today);
+        if policy.release_dates.is_empty()
+            && !toml_edit::Document::parse(&text)?.contains_key("release_dates")
+        {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("\n[release_dates]\n\"{version}\" = \"{date}\"\n"));
+        } else {
+            let newline = if text.contains("\r\n") && !text.replace("\r\n", "").contains('\n') {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let mut document = text.parse::<DocumentMut>()?;
+            write_date(&mut document, &version, date);
+            text = document.to_string().replace('\n', newline);
+        }
         Policy::parse(&text).with_context(|| format!("record release {version}"))?;
         Ok(Some(text))
     })?;
@@ -32,6 +63,28 @@ pub fn record(root: &Path, mut version: Release) -> Result<()> {
         println!("Release {version} is already recorded in goldfish.toml");
     }
     Ok(())
+}
+
+pub fn write_date(document: &mut DocumentMut, version: &Release, date: ReleaseDate) {
+    if !document.contains_key("release_dates") {
+        document.insert("release_dates", Item::Table(Table::new()));
+    }
+    let dates = &mut document["release_dates"];
+    // Keep an existing spelling such as "1.2" instead of adding a second key.
+    let key = dates
+        .as_table_like()
+        .and_then(|table| {
+            table
+                .iter()
+                .find(|(key, _)| key.parse::<Release>().as_ref().is_ok_and(|r| r == version))
+                .map(|(key, _)| key.to_owned())
+        })
+        .unwrap_or_else(|| version.to_string());
+    let mut entry = toml_edit::Value::from(date.to_string());
+    if let Some(previous) = dates.get(&key).and_then(toml_edit::Item::as_value) {
+        *entry.decor_mut() = previous.decor().clone();
+    }
+    dates[&key] = value(entry);
 }
 
 fn append(text: &mut String, releases: &Spanned<Vec<Spanned<String>>>, version: &Release) {

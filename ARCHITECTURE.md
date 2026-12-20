@@ -16,6 +16,16 @@ Commands look for `goldfish.toml` in the current repository. Use `--root <path>`
 - Goldfish takes the newest earlier releases in the target's major version first. The latest shipped release of the immediately preceding major can fill one slot. For example, `2.0` can take the latest `1.x` directly, while an older `1.x` must upgrade to that bridge first. `0.x` to `1.0` follows the same rule. With `allow_skipped_releases = false`, only the newest eligible source counts.
 - A positive `window` on a `[[change]]` replaces the default **for that entry's retirement decision**. Verification always tests the global paths plus any extra paths from longer persisted-data windows for entries still active or being retired in the target. Shorter overrides never drop a global test path.
 
+### UTC dates and time windows
+
+Replace `[upgrade].window` with `window_days` to measure support in UTC calendar days. A change can override either default with `window` or `window_days`. Verification tests the union of the default paths and the paths covered by active persisted-data overrides. Major-version, bridge, and skipped-upgrade rules still apply. A bridge must also pass the age limit.
+
+`goldfish release 1.2` records the current UTC date in `[release_dates]`. To supply the actual publication date or backfill an undated version, use `goldfish release 1.2 --date 2026-02-01`. The resulting entry is `"1.2.0" = "2026-02-01"`. Dates must be nondecreasing in version order; multiple releases can share a date. Backfill all published versions before enabling a time window. `check --base` protects existing publication dates.
+
+`status`, `explain`, and `issues` without `--target` evaluate the latest published release as of today or `--as-of YYYY-MM-DD`. For an explicit target, Goldfish uses its recorded date if present. For an undated planned target, it uses UTC today or `--as-of`. `retire` records the date for an undated target when time windows are configured. Publishing records the actual date and revalidates the retirement. `--as-of` cannot change a recorded date during release checks.
+
+`forecast --days N [--as-of YYYY-MM-DD]` shows expirations with the current release history held fixed. `forecast --next N` projects release-count windows; add `--every-days N` to also project time windows using a cadence measured from the latest publication date.
+
 ## Tracking and retiring code
 
 Each `[[change]]` records a unique ID, a kind, a reason, the release that introduced the fallback (`introduced`), and the last release that wrote the old format or used the old interface (`last_legacy_writer`). Put `goldfish:compat <id>` on its own comment line immediately above each branch or helper that implements the fallback. Supported comment prefixes are `#`, `//`, and `--`. Goldfish scans tracked files and new files Git doesn't ignore. It can check marked code against the policy; reviewers still need to spot unmarked fallbacks.
@@ -125,6 +135,8 @@ repository = "owner/repo"
 ```
 
 `goldfish issues` previews candidates for the latest release listed in `releases`. Run `goldfish issues --target 1.4 --publish` to open missing issues with `gh`. It shows marked code and the checks reviewers should use. An existing issue for the same change ID, even if closed, prevents duplicates.
+
+With time windows, a trusted scheduled job can run `goldfish issues --publish` without `--target` to find fallbacks that expire between releases. The consuming project chooses the schedule.
 
 Run publishing from a trusted GitHub Actions job triggered after a release is published and listed in `goldfish.toml`. If the list is updated in a later commit, use that checkout instead. For same-repository publishing, give the job `contents: read` and `issues: write`, set `GH_TOKEN`, and use one concurrency group so two jobs can't open the same issue at once.
 

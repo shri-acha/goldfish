@@ -20,6 +20,9 @@ pub struct Add {
     /// Override the default release window for this change
     #[arg(long)]
     window: Option<usize>,
+    /// Override the default window with a number of calendar days
+    #[arg(long, conflicts_with = "window")]
+    window_days: Option<u32>,
     /// Application migration ID for persisted data
     #[arg(long)]
     migration: Option<String>,
@@ -47,6 +50,7 @@ impl Add {
                 last_legacy_writer: policy.release_line(&self.last_legacy_writer),
                 reason: self.reason,
                 window: self.window,
+                window_days: self.window_days,
                 migration: self.migration,
                 retired: None,
                 retirement_evidence: None,

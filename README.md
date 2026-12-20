@@ -141,6 +141,20 @@ goldfish diff --base origin/main --target 1.4
 
 `verification.state` is `planned` unless you add `--verify`. With `--verify --json`, verification progress goes to stderr; a successful run emits an `executed` report on stdout. `--review-only` filters the change list but preserves the verification plan.
 
+### Use a time window
+
+Replace `window = 2` in `[upgrade]` with `window_days = 90` to support releases for 90 calendar days. To override just one change, pass `--window-days 90` to `goldfish add`.
+
+`goldfish release <version>` records today's UTC date. Pass `--date YYYY-MM-DD` for a release published on another day. Backfill undated versions with the same command before enabling time windows.
+
+```sh
+goldfish status --review-only
+goldfish forecast --days 90
+goldfish check --target 1.4 --as-of 2026-05-10
+```
+
+A source is still supported on day 90 and expires on day 91. For time-based policies, `goldfish issues --publish` checks today's review queue when called without a target. Run it on whatever schedule your project chooses.
+
 See [Architecture and setup](ARCHITECTURE.md) for release windows, upgrade tests, retirement rules, and GitHub issue setup.
 
 ## Develop Goldfish

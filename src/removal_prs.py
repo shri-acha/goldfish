@@ -51,7 +51,7 @@ def rewrite(path, rule, change_id, expected):
     path.write_bytes(b''.join(line for line in lines if not marker.fullmatch(line)))
 
 
-def propose(root, work, binary, target, base, branch, candidate):
+def propose(root, work, binary, target, date_args, base, branch, candidate):
     change_id = candidate['id']
     config = work / '.goldfish' / 'piranha' / f'{change_id}.toml'
     if not config.exists():
@@ -73,7 +73,7 @@ def propose(root, work, binary, target, base, branch, candidate):
         files[path] = files.get(path, 0) + 1
     for path, count in files.items():
         rewrite(path, rule, change_id, count)
-    subprocess.run([binary, 'retire', change_id, '--target', target], cwd=work, stdout=subprocess.DEVNULL, check=True)
+    subprocess.run([binary, 'retire', change_id, '--target', target, *date_args], cwd=work, stdout=subprocess.DEVNULL, check=True)
     run(work, 'git', 'add', '-u')
     # Only the staged proposal may be published, even if a fixture hook writes files.
     tree = run(work, 'git', 'write-tree')
@@ -115,7 +115,7 @@ def propose(root, work, binary, target, base, branch, candidate):
               '--draft', '--title', title, '--body', f"{change['reason']}\n\nGoldfish retirement check passed against {base}."))
 
 
-def main(binary, target, branch=None):
+def main(binary, target, as_of, branch=None):
     root = Path.cwd()
     base = run(root, 'git', 'rev-parse', 'HEAD')
     if branch is not None:
@@ -127,8 +127,10 @@ def main(binary, target, branch=None):
         work = Path(temp) / 'repo'
         run(root, 'git', 'clone', '--quiet', '--no-hardlinks', '--no-checkout', root, work)
         run(work, 'git', 'checkout', '--quiet', '--detach', base)
-        queue = json.loads(run(work, binary, 'status', '--target', target, '--review-only', '--json'))
+        date_args = ['--as-of', as_of] if as_of else []
+        queue = json.loads(run(work, binary, 'status', '--target', target, '--review-only', '--json', *date_args))
         target = queue['target']
+        date_args = ['--as-of', queue['as_of']] if 'as_of' in queue else []
         if not queue['changes']:
             print(f'No fallbacks are due for removal review at {target}.')
         for candidate in queue['changes']:
@@ -136,7 +138,7 @@ def main(binary, target, branch=None):
             with TemporaryDirectory(dir=temp) as checkout:
                 path = Path(checkout)
                 run(work, 'git', 'clone', '--quiet', '--local', work, path)
-                propose(root, path, binary, target, base, branch, candidate)
+                propose(root, path, binary, target, date_args, base, branch, candidate)
 
 
 if __name__ == '__main__':

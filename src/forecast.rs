@@ -1,5 +1,7 @@
-use anyhow::{Context, Result};
-use goldfish::policy::{Policy, Release, ReleaseUnit};
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, ensure};
+use goldfish::policy::{Policy, Release, ReleaseDate, ReleaseUnit, Window};
 use serde::Serialize;
 
 pub const MAX_RELEASES: u8 = 100;
@@ -7,6 +9,8 @@ pub const MAX_RELEASES: u8 = 100;
 #[derive(Serialize)]
 struct Row {
     target: Release,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date: Option<ReleaseDate>,
     newly_eligible: Vec<String>,
     remaining_required: usize,
 }
@@ -17,39 +21,72 @@ struct Forecast {
     release_unit: ReleaseUnit,
     already_due: Vec<String>,
     releases: Vec<Row>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    time_windows_omitted: bool,
 }
 
 /// Evaluate the next release before recording it in the simulated history.
 pub fn project_next<T>(
     policy: &mut Policy,
+    date: Option<ReleaseDate>,
     evaluate: impl FnOnce(&Policy, Release) -> T,
 ) -> Option<T> {
     let target = policy.releases.last()?.next(policy.upgrade.release_unit)?;
+    if let Some(date) = date {
+        policy.release_dates.insert(target.clone(), date);
+    }
     let result = evaluate(policy, target.clone());
     policy.releases.push(target);
     Some(result)
 }
 
 /// Project review eligibility over the next releases without touching the repository.
-fn project(mut policy: Policy, next: usize) -> Result<Forecast> {
+fn project(mut policy: Policy, next: usize, every_days: Option<u32>) -> Result<Forecast> {
     let latest =
         policy.releases.last().cloned().context(
             "no published releases in goldfish.toml; run goldfish release <version> first",
         )?;
     let unit = policy.upgrade.release_unit;
+    let mut date = every_days
+        .map(|_| {
+            policy
+                .release_dates
+                .get(&latest)
+                .copied()
+                .context("release cadence requires a date for the latest release")
+        })
+        .transpose()?;
+    let time_windows_omitted = every_days.is_none() && policy.uses_time_windows();
+    let selected: Vec<_> = policy
+        .changes
+        .iter()
+        .map(|change| {
+            !time_windows_omitted || matches!(policy.window_for(change), Window::Releases(_))
+        })
+        .collect();
     let mut reported: Vec<bool> = policy
         .changes
         .iter()
-        .map(|change| policy.due_for_review(change, &latest))
+        .zip(&selected)
+        .map(|(change, selected)| *selected && policy.due_for_review(change, &latest))
         .collect();
     let already_due = ids(&policy, &reported);
     let mut releases = Vec::with_capacity(next);
     let mut previous = latest.clone();
     for _ in 0..next {
-        let row = project_next(&mut policy, |policy, target| {
+        if let Some(days) = every_days {
+            date = Some(
+                date.and_then(|date| date.checked_add_days(days))
+                    .context("release forecast exceeds the supported date range")?,
+            );
+        }
+        let row = project_next(&mut policy, date, |policy, target| {
             let mut newly = vec![false; policy.changes.len()];
             let mut remaining_required = 0;
             for (index, change) in policy.changes.iter().enumerate() {
+                if !selected[index] {
+                    continue;
+                }
                 if !reported[index] && policy.due_for_review(change, &target) {
                     newly[index] = true;
                     reported[index] = true;
@@ -60,6 +97,7 @@ fn project(mut policy: Policy, next: usize) -> Result<Forecast> {
             }
             Row {
                 target,
+                date,
                 newly_eligible: ids(policy, &newly),
                 remaining_required,
             }
@@ -73,6 +111,7 @@ fn project(mut policy: Policy, next: usize) -> Result<Forecast> {
         release_unit: unit,
         already_due,
         releases,
+        time_windows_omitted,
     })
 }
 
@@ -86,8 +125,8 @@ fn ids(policy: &Policy, selected: &[bool]) -> Vec<String> {
         .collect()
 }
 
-pub fn run(policy: Policy, next: usize, json: bool) -> Result<()> {
-    let forecast = project(policy, next)?;
+pub fn run(policy: Policy, next: usize, every_days: Option<u32>, json: bool) -> Result<()> {
+    let forecast = project(policy, next, every_days)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&forecast)?);
         return Ok(());
@@ -100,6 +139,9 @@ pub fn run(policy: Policy, next: usize, json: bool) -> Result<()> {
         "Forecast after {} ({unit} releases, next {next})",
         forecast.latest
     );
+    if forecast.time_windows_omitted {
+        println!("Time windows omitted; use forecast --days or provide --every-days.");
+    }
     println!(
         "Already due for removal review at {}: {}",
         forecast.latest,
@@ -112,7 +154,7 @@ pub fn run(policy: Policy, next: usize, json: bool) -> Result<()> {
     let width = forecast
         .releases
         .iter()
-        .map(|row| row.target.to_string().len())
+        .map(|row| row.target.to_string().len() + if row.date.is_some() { 13 } else { 0 })
         .max()
         .unwrap_or(0)
         .max("RELEASE".len());
@@ -123,7 +165,10 @@ pub fn run(policy: Policy, next: usize, json: bool) -> Result<()> {
     for row in &forecast.releases {
         println!(
             "{:<width$}  {:<14}  {:<18}  {}",
-            row.target.to_string(),
+            row.date.map_or_else(
+                || row.target.to_string(),
+                |date| format!("{} ({date})", row.target)
+            ),
             row.newly_eligible.len(),
             row.remaining_required,
             list(&row.newly_eligible)
@@ -135,6 +180,62 @@ pub fn run(policy: Policy, next: usize, json: bool) -> Result<()> {
     println!(
         "This is a projection, not sign-off or verification: retiring a fallback still needs retirement evidence or a verified upgrade."
     );
+    Ok(())
+}
+
+pub fn calendar(policy: &Policy, days: u32, as_of: Option<ReleaseDate>, json: bool) -> Result<()> {
+    ensure!(
+        policy.uses_time_windows(),
+        "calendar forecast requires a time window"
+    );
+    let latest = policy
+        .releases
+        .last()
+        .context("no published releases in goldfish.toml")?;
+    let start = policy
+        .review_date(latest, as_of)?
+        .context("missing review date")?;
+    let end = start
+        .checked_add_days(days)
+        .context("calendar forecast exceeds the supported date range")?;
+    let mut already_due = Vec::new();
+    let mut dates: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for change in policy
+        .active_changes(latest)
+        .filter(|c| matches!(policy.window_for(c), Window::Days(_)))
+    {
+        if policy.due_for_review_on(change, latest, Some(start)) {
+            already_due.push(&change.id);
+        } else if let Some(date) = policy
+            .window_timing(change, latest, Some(start))
+            .review_eligible_on
+            && date > start
+            && date <= end
+        {
+            dates.entry(date).or_default().push(&change.id);
+        }
+    }
+    if json {
+        let dates: Vec<_> = dates
+            .into_iter()
+            .map(|(date, ids)| serde_json::json!({"date": date, "newly_eligible": ids}))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"latest": latest, "as_of": start, "through": end, "already_due": already_due, "dates": dates})
+            )?
+        );
+    } else {
+        println!("Compatibility forecast for {latest}: {start} through {end} (no new releases)");
+        let already_due: Vec<_> = already_due.into_iter().cloned().collect();
+        println!("Already due: {}", list(&already_due));
+        println!("DATE        IDS");
+        for (date, ids) in dates {
+            let ids: Vec<_> = ids.into_iter().cloned().collect();
+            println!("{date}  {}", list(&ids));
+        }
+    }
     Ok(())
 }
 

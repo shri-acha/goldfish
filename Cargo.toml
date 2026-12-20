@@ -10,6 +10,7 @@ github-issues = []
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["now", "std"] }
 clap = { version = "4", features = ["derive"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }

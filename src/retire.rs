@@ -1,10 +1,10 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use goldfish::policy::{ChangeKind, Policy, Release};
+use goldfish::policy::{ChangeKind, Policy, Release, ReleaseDate};
 use toml_edit::{DocumentMut, Item, value};
 
-use crate::repository;
+use crate::{release, repository};
 
 #[derive(clap::Args)]
 pub struct Retire {
@@ -13,6 +13,9 @@ pub struct Retire {
     /// Release in which the fallback is removed
     #[arg(long)]
     target: Release,
+    /// Evaluation date for an unscheduled target (YYYY-MM-DD)
+    #[arg(long)]
+    as_of: Option<ReleaseDate>,
     /// HTTPS sign-off link for an external consumer, if not already recorded
     #[arg(long)]
     evidence: Option<String>,
@@ -27,9 +30,13 @@ impl Retire {
         let evidence = &self.evidence;
         let mut target = self.target;
         let mut assess = |text: String| -> Result<Option<String>> {
-            let policy = Policy::parse(&text)?;
+            let mut policy = Policy::parse(&text)?;
             target = policy.release_line(&target);
             policy.validate_current_target(&target)?;
+            let date_is_new = !policy.release_dates.contains_key(&target);
+            let date_to_record = policy
+                .set_target_date(&target, self.as_of)?
+                .filter(|_| date_is_new);
             let (index, change) = policy
                 .changes
                 .iter()
@@ -73,6 +80,9 @@ impl Retire {
             }
 
             let mut document = text.parse::<DocumentMut>()?;
+            if let Some(date) = date_to_record {
+                release::write_date(&mut document, &target, date);
+            }
             let entry = document
                 .get_mut("change")
                 .and_then(|changes| changes.get_mut(index))
@@ -97,6 +107,9 @@ impl Retire {
             let validation =
                 Policy::parse(&updated).with_context(|| format!("retire {id} in {target}"));
             if self.dry_run {
+                if let Some(date) = date_to_record {
+                    println!("Would record {date} for {target} in [release_dates]");
+                }
                 println!("Would set retired = \"{target}\"");
                 if let Some(link) = evidence {
                     println!(

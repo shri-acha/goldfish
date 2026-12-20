@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use goldfish::policy::{Change, Policy, Release};
+use goldfish::policy::{Change, Policy, Release, ReleaseDate};
 use serde::Serialize;
 
 use crate::{
@@ -64,10 +64,17 @@ fn sources(releases: impl IntoIterator<Item = impl ToString>) -> String {
     }
 }
 
-pub fn run(root: &Path, base: &str, policy: &Policy, target: &Release) -> Result<()> {
+pub fn run(
+    root: &Path,
+    base: &str,
+    mut policy: Policy,
+    target: &Release,
+    date: Option<ReleaseDate>,
+) -> Result<()> {
     let oid = repository::base_commit(root, base)?;
     let bytes = repository::git(root, &["show", &format!("{oid}:{}", repository::CONFIG)])?;
-    let previous = Policy::parse(std::str::from_utf8(&bytes)?).context("invalid base policy")?;
+    let mut previous =
+        Policy::parse(std::str::from_utf8(&bytes)?).context("invalid base policy")?;
     let old_target = &previous.release_line(target);
     let target = &policy.release_line(target);
     let mut lines = Vec::new();
@@ -80,6 +87,33 @@ pub fn run(root: &Path, base: &str, policy: &Policy, target: &Release) -> Result
             sources(&policy.releases)
         ));
     }
+    for version in previous
+        .release_dates
+        .keys()
+        .chain(policy.release_dates.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let before = previous.release_dates.get(version);
+        let after = policy.release_dates.get(version);
+        if before != after {
+            let display = |date: Option<&ReleaseDate>| {
+                date.map_or_else(|| "none".into(), ToString::to_string)
+            };
+            lines.push(format!(
+                "Release date for {version}: {} -> {}",
+                display(before),
+                display(after)
+            ));
+        }
+    }
+    let old_date = if previous.release_dates.contains_key(old_target) {
+        None
+    } else {
+        date.or_else(|| policy.uses_time_windows().then(ReleaseDate::today))
+    };
+    previous.set_target_date(old_target, old_date)?;
+    policy.set_target_date(target, date)?;
+    let policy = &policy;
     if previous.verification != policy.verification {
         lines.push("Verification configuration changed".into());
     }
