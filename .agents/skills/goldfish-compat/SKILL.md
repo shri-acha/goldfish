@@ -16,7 +16,7 @@ goldfish add old-client-field --kind external-consumer --introduced 1.2 \
   --last-legacy-writer 1.1 --reason 'Version 1.1 clients send the old field'
 ```
 
-Pass `--window <releases>` when the change needs an override. For persisted data, use `--kind persisted-data --migration <migration-id>`.
+Pass `--window <releases>` or `--window-days <days>` when the change needs an override. Time windows require publication dates for all tracked releases. For persisted data, use `--kind persisted-data --migration <migration-id>`.
 
 ## Verify persisted-data migrations
 

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use goldfish::policy::{ChangeKind, Policy, Release, ReleaseUnit};
+use goldfish::policy::{ChangeKind, Policy, Release, ReleaseDate, ReleaseUnit, WindowTiming};
 use serde::Serialize;
 
 use crate::forecast::{MAX_RELEASES, project_next};
@@ -22,7 +22,12 @@ struct Explanation {
     reason: String,
     introduced: Release,
     last_legacy_writer: Release,
-    window: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_days: Option<u32>,
+    #[serde(flatten)]
+    timing: WindowTiming,
     release_unit: ReleaseUnit,
     allow_skipped_releases: bool,
     supported_sources: Vec<Release>,
@@ -35,13 +40,28 @@ struct Explanation {
     verification_required: bool,
 }
 
-pub fn run(mut policy: Policy, id: &str, target: &Release, json: bool) -> Result<()> {
+pub fn run(
+    mut policy: Policy,
+    id: &str,
+    target: &Release,
+    date: Option<ReleaseDate>,
+    json: bool,
+) -> Result<()> {
     let index = policy
         .changes
         .iter()
         .position(|change| change.id == id)
         .with_context(|| format!("unknown compatibility change: {id}"))?;
     let change = &policy.changes[index];
+    let supported_sources: Vec<_> = policy
+        .change_sources_on(change, target, date)
+        .cloned()
+        .collect();
+    let requiring_sources: Vec<_> = supported_sources
+        .iter()
+        .filter(|source| *source <= &change.last_legacy_writer)
+        .cloned()
+        .collect();
     let state = if &change.introduced > target {
         State::NotIntroduced
     } else if change
@@ -50,12 +70,13 @@ pub fn run(mut policy: Policy, id: &str, target: &Release, json: bool) -> Result
         .is_some_and(|retired| retired <= target)
     {
         State::Retired
-    } else if policy.still_required(change, target) {
+    } else if !requiring_sources.is_empty() {
         State::Required
     } else {
         State::Review
     };
     let sign_off_required = change.kind == ChangeKind::ExternalConsumer;
+    let (window, window_days) = policy.window_for(change).fields();
     let mut report = Explanation {
         id: change.id.clone(),
         kind: change.kind,
@@ -64,17 +85,19 @@ pub fn run(mut policy: Policy, id: &str, target: &Release, json: bool) -> Result
         reason: change.reason.clone(),
         introduced: change.introduced.clone(),
         last_legacy_writer: change.last_legacy_writer.clone(),
-        window: policy.window_for(change),
+        window,
+        window_days,
+        timing: policy.window_timing(change, target, date),
         release_unit: policy.upgrade.release_unit,
         allow_skipped_releases: policy.upgrade.allow_skipped_releases,
-        supported_sources: policy.change_sources(change, target).cloned().collect(),
+        supported_sources,
         requiring_sources: if matches!(state, State::Required) {
-            policy.requiring_sources(change, target).cloned().collect()
+            requiring_sources
         } else {
             Vec::new()
         },
         projected_review: policy
-            .due_for_review(change, target)
+            .due_for_review_on(change, target, date)
             .then(|| target.clone()),
         retired: change.retired.clone(),
         retirement_evidence: change.retirement_evidence.clone(),
@@ -83,7 +106,7 @@ pub fn run(mut policy: Policy, id: &str, target: &Release, json: bool) -> Result
             || policy.compat.require_external_consumer_window,
         verification_required: !sign_off_required,
     };
-    if report.retired.is_none() && report.projected_review.is_none() {
+    if window_days.is_none() && report.retired.is_none() && report.projected_review.is_none() {
         report.projected_review = projected_review(&mut policy, index, target);
     }
     if json {
@@ -96,7 +119,7 @@ pub fn run(mut policy: Policy, id: &str, target: &Release, json: bool) -> Result
 
 fn projected_review(policy: &mut Policy, index: usize, target: &Release) -> Option<Release> {
     for _ in 0..MAX_RELEASES {
-        let eligible = project_next(policy, |policy, next| {
+        let eligible = project_next(policy, None, |policy, next| {
             (&next >= target && policy.due_for_review(&policy.changes[index], &next))
                 .then_some(next)
         })?;
@@ -123,7 +146,15 @@ fn print(report: &Explanation) {
     println!("\n  {}\n", report.reason);
     println!("  Introduced:         {}", report.introduced);
     println!("  Last legacy writer: {}", report.last_legacy_writer);
-    println!("  Support window:     {} {unit} releases", report.window);
+    if let Some(window) = report.window {
+        println!("  Support window:     {window} {unit} releases");
+    } else if let Some(days) = report.window_days {
+        println!("  Support window:     {days} days");
+    }
+    if let Some(date) = report.timing.as_of {
+        println!("  Evaluation date:    {date}");
+    }
+    crate::print_window_timing(&report.timing);
     if !report.allow_skipped_releases {
         println!("  Skipped upgrades:   Disallowed; only one source is supported");
     }
@@ -141,7 +172,7 @@ fn print(report: &Explanation) {
         if !matches!(report.state, State::Review) {
             println!("  Projected review:   {review} (assuming sequential releases)");
         }
-    } else {
+    } else if report.window_days.is_none() {
         println!(
             "  Projected review:   No match within {MAX_RELEASES} releases on the latest major line"
         );

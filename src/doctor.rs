@@ -1,11 +1,16 @@
 use std::{collections::BTreeSet, path::Path};
 
 use anyhow::{Result, ensure};
-use goldfish::policy::{Policy, Release};
+use goldfish::policy::{Policy, Release, ReleaseDate};
 
 use crate::{repository, verify};
 
-pub fn run(root: &Path, policy: &Policy, target: Option<Release>) -> Result<()> {
+pub fn run(
+    root: &Path,
+    mut policy: Policy,
+    target: Option<Release>,
+    as_of: Option<ReleaseDate>,
+) -> Result<()> {
     println!("OK Policy and release history");
     let Some(target) = target.as_ref().or(policy.releases.last()) else {
         repository::scan(root)?;
@@ -14,6 +19,8 @@ pub fn run(root: &Path, policy: &Policy, target: Option<Release>) -> Result<()> 
     };
     let target = &policy.release_line(target);
     policy.validate_current_target(target)?;
+    policy.set_target_date(target, as_of)?;
+    let policy = &policy;
     println!("Checking readiness for {target}");
     let mut problems = Vec::new();
     match repository::scan(root).and_then(|markers| repository::check(policy, &markers, target)) {

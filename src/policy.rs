@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use anyhow::{Context, Result, ensure};
+use chrono::NaiveDate;
 use semver::Version;
 use serde::{Deserialize, Deserializer};
 use serde::{Serialize, Serializer};
@@ -70,10 +71,111 @@ pub enum ReleaseUnit {
     Patch,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ReleaseDate(NaiveDate);
+
+impl FromStr for ReleaseDate {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").context("expected YYYY-MM-DD")?;
+        ensure!(
+            value.len() == 10 && !value.starts_with("0000") && date.to_string() == value,
+            "expected YYYY-MM-DD with a year from 0001 to 9999"
+        );
+        Ok(Self(date))
+    }
+}
+
+impl fmt::Display for ReleaseDate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl ReleaseDate {
+    pub fn today() -> Self {
+        Self(chrono::Utc::now().date_naive())
+    }
+
+    pub fn days_since(self, earlier: Self) -> i64 {
+        (self.0 - earlier.0).num_days()
+    }
+
+    pub fn checked_add_days(self, days: u32) -> Option<Self> {
+        let date = self
+            .0
+            .checked_add_days(chrono::Days::new(u64::from(days)))?;
+        (date <= NaiveDate::from_ymd_opt(9999, 12, 31)?).then_some(Self(date))
+    }
+}
+
+impl<'de> Deserialize<'de> for ReleaseDate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl Serialize for ReleaseDate {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Window {
+    Releases(usize),
+    Days(u32),
+}
+
+impl Window {
+    pub fn fields(self) -> (Option<usize>, Option<u32>) {
+        match self {
+            Self::Releases(count) => (Some(count), None),
+            Self::Days(days) => (None, Some(days)),
+        }
+    }
+
+    fn includes(self, index: usize, age: Option<i64>) -> bool {
+        match self {
+            Self::Releases(count) => index < count,
+            // An undated target must never make a source expire. Commands and policy
+            // validation require a date before making decisions about such a target.
+            Self::Days(days) => age.is_none_or(|age| age <= i64::from(days)),
+        }
+    }
+}
+
+impl fmt::Display for Window {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Releases(count) => write!(f, "{count}"),
+            Self::Days(days) => write!(f, "{days} days"),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct WindowTiming {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<ReleaseDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_legacy_writer_date: Option<ReleaseDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_through: Option<ReleaseDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_eligible_on: Option<ReleaseDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days_remaining: Option<i64>,
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct UpgradePolicy {
-    pub window: usize,
+    pub window: Option<usize>,
+    pub window_days: Option<u32>,
     pub release_unit: ReleaseUnit,
     pub allow_skipped_releases: bool,
 }
@@ -103,6 +205,7 @@ pub struct Change {
     pub last_legacy_writer: Release,
     pub reason: String,
     pub window: Option<usize>,
+    pub window_days: Option<u32>,
     pub migration: Option<String>,
     pub retirement_evidence: Option<String>,
     pub retired: Option<Release>,
@@ -148,12 +251,29 @@ pub struct GitHubIssues {
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub releases: Vec<Release>,
+    #[serde(default, deserialize_with = "release_dates")]
+    pub release_dates: BTreeMap<Release, ReleaseDate>,
     pub upgrade: UpgradePolicy,
     pub compat: CompatPolicy,
     #[serde(default, rename = "change")]
     pub changes: Vec<Change>,
     pub verification: Option<Verification>,
     pub github_issues: Option<GitHubIssues>,
+}
+
+fn release_dates<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<Release, ReleaseDate>, D::Error> {
+    let mut dates = BTreeMap::new();
+    for (version, date) in BTreeMap::<String, ReleaseDate>::deserialize(deserializer)? {
+        let release: Release = version.parse().map_err(serde::de::Error::custom)?;
+        if dates.insert(release.clone(), date).is_some() {
+            return Err(serde::de::Error::custom(format!(
+                "duplicate date for release {release}"
+            )));
+        }
+    }
+    Ok(dates)
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -188,14 +308,36 @@ impl Policy {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(self.upgrade.window > 0, "upgrade.window must be positive");
+        ensure!(
+            self.upgrade.window.is_some() != self.upgrade.window_days.is_some(),
+            "[upgrade] must set exactly one of window or window_days"
+        );
+        ensure!(
+            self.upgrade.window != Some(0),
+            "upgrade.window must be positive"
+        );
+        ensure!(
+            self.upgrade.window_days != Some(0),
+            "upgrade.window_days must be positive"
+        );
         ensure!(
             self.releases.windows(2).all(|pair| pair[0] < pair[1]),
             "releases must be strictly increasing"
         );
+        let timed = self.uses_time_windows();
         for release in &self.releases {
             self.validate_unit(release)?;
+            if timed {
+                self.require_date(release)?;
+            }
         }
+        for release in self.release_dates.keys() {
+            self.validate_target(release)?;
+        }
+        ensure!(
+            self.release_dates.values().is_sorted(),
+            "release_dates must be nondecreasing in release order"
+        );
         let mut ids = BTreeMap::new();
         for change in &self.changes {
             let id = &change.id;
@@ -205,7 +347,15 @@ impl Policy {
                 "duplicate change ID: {id}"
             );
             ensure!(!change.reason.trim().is_empty(), "{id}: missing reason");
+            ensure!(
+                change.window.is_none() || change.window_days.is_none(),
+                "{id}: set at most one of window or window_days"
+            );
             ensure!(change.window != Some(0), "{id}: window must be positive");
+            ensure!(
+                change.window_days != Some(0),
+                "{id}: window_days must be positive"
+            );
             self.validate_target(&change.introduced)?;
             ensure!(
                 self.releases.contains(&change.last_legacy_writer),
@@ -217,6 +367,9 @@ impl Policy {
             );
             if let Some(retired) = &change.retired {
                 self.validate_target(retired)?;
+                if timed {
+                    self.require_date(retired)?;
+                }
                 ensure!(
                     retired > &change.introduced,
                     "{id}: retired must follow introduced"
@@ -284,6 +437,9 @@ impl Policy {
                 );
                 for pair in route.releases.windows(2) {
                     self.validate_target(&pair[1])?;
+                    if timed {
+                        self.require_date(&pair[1])?;
+                    }
                     ensure!(
                         self.verification_sources(&pair[1]).any(|r| r == &pair[0]),
                         "unsupported verification route hop {} -> {}",
@@ -360,20 +516,108 @@ impl Policy {
         Ok(())
     }
 
-    pub fn window_for(&self, change: &Change) -> usize {
-        change.window.unwrap_or(self.upgrade.window)
+    pub fn uses_time_windows(&self) -> bool {
+        self.upgrade.window_days.is_some()
+            || self
+                .changes
+                .iter()
+                .any(|change| change.window_days.is_some())
     }
 
-    fn sources_in_window<'a>(
+    fn require_date(&self, target: &Release) -> Result<()> {
+        ensure!(
+            self.release_dates.contains_key(target),
+            "{target}: a time window requires a date in [release_dates]"
+        );
+        Ok(())
+    }
+
+    /// Resolve a release evaluation date. Only dates for unpublished, unscheduled
+    /// releases may be supplied by the caller or default to today.
+    pub fn date_for_target(
+        &self,
+        target: &Release,
+        as_of: Option<ReleaseDate>,
+    ) -> Result<Option<ReleaseDate>> {
+        if !self.uses_time_windows() {
+            return Ok(None);
+        }
+        if let Some(&recorded) = self.release_dates.get(target) {
+            ensure!(
+                as_of.is_none_or(|date| date == recorded),
+                "{target}: --as-of must match the date recorded in [release_dates] ({recorded})"
+            );
+            return Ok(Some(recorded));
+        }
+        let date = as_of.unwrap_or_else(ReleaseDate::today);
+        if let Some((release, earliest)) = self.release_dates.range(..target.clone()).next_back() {
+            ensure!(
+                date >= *earliest,
+                "{target}: evaluation date {date} predates {release} ({earliest})"
+            );
+        }
+        if let Some((release, latest)) = self.release_dates.range(target.clone()..).next() {
+            ensure!(
+                date <= *latest,
+                "{target}: evaluation date {date} follows {release} ({latest})"
+            );
+        }
+        Ok(Some(date))
+    }
+
+    pub fn set_target_date(
+        &mut self,
+        target: &Release,
+        as_of: Option<ReleaseDate>,
+    ) -> Result<Option<ReleaseDate>> {
+        let date = self.date_for_target(target, as_of)?;
+        if let Some(date) = date {
+            self.release_dates.insert(target.clone(), date);
+        }
+        Ok(date)
+    }
+
+    pub fn review_date(
+        &self,
+        latest: &Release,
+        as_of: Option<ReleaseDate>,
+    ) -> Result<Option<ReleaseDate>> {
+        if !self.uses_time_windows() {
+            return Ok(None);
+        }
+        let date = as_of.unwrap_or_else(ReleaseDate::today);
+        let published = self.release_dates.get(latest).with_context(|| {
+            format!("{latest}: a time window requires a date in [release_dates]")
+        })?;
+        ensure!(
+            date >= *published,
+            "review date {date} predates {latest} ({published})"
+        );
+        Ok(Some(date))
+    }
+
+    fn default_window(&self) -> Window {
+        self.upgrade.window_days.map_or_else(
+            || Window::Releases(self.upgrade.window.expect("validated upgrade window")),
+            Window::Days,
+        )
+    }
+
+    pub fn window_for(&self, change: &Change) -> Window {
+        if let Some(days) = change.window_days {
+            Window::Days(days)
+        } else if let Some(count) = change.window {
+            Window::Releases(count)
+        } else {
+            self.default_window()
+        }
+    }
+
+    fn source_candidates<'a>(
         &'a self,
         target: &'a Release,
-        window: usize,
-    ) -> impl Iterator<Item = &'a Release> {
-        let count = if self.upgrade.allow_skipped_releases {
-            window
-        } else {
-            1
-        };
+        date: Option<ReleaseDate>,
+    ) -> impl Iterator<Item = (&'a Release, usize, Option<i64>)> {
         let bridge = target.0.major.checked_sub(1).and_then(|major| {
             self.releases
                 .iter()
@@ -386,30 +630,80 @@ impl Policy {
             .filter(move |release| {
                 (release.0.major == target.0.major && *release < target) || Some(*release) == bridge
             })
-            .take(count)
+            .take(if self.upgrade.allow_skipped_releases {
+                usize::MAX
+            } else {
+                1
+            })
+            .enumerate()
+            .map(move |(index, source)| {
+                let age = date
+                    .zip(self.release_dates.get(source))
+                    .map(|(target, source)| target.days_since(*source));
+                (source, index, age)
+            })
+    }
+
+    fn sources_in_window<'a>(
+        &'a self,
+        target: &'a Release,
+        window: Window,
+    ) -> impl Iterator<Item = &'a Release> {
+        self.sources_in_window_on(target, window, self.release_dates.get(target).copied())
+    }
+
+    fn sources_in_window_on<'a>(
+        &'a self,
+        target: &'a Release,
+        window: Window,
+        date: Option<ReleaseDate>,
+    ) -> impl Iterator<Item = &'a Release> {
+        self.source_candidates(target, date)
+            .take_while(move |&(_, index, age)| window.includes(index, age))
+            .map(|(release, _, _)| release)
     }
 
     pub fn sources<'a>(&'a self, target: &'a Release) -> impl Iterator<Item = &'a Release> {
-        self.sources_in_window(target, self.upgrade.window)
+        self.sources_in_window(target, self.default_window())
+    }
+
+    pub fn sources_on<'a>(
+        &'a self,
+        target: &'a Release,
+        date: Option<ReleaseDate>,
+    ) -> impl Iterator<Item = &'a Release> {
+        self.sources_in_window_on(target, self.default_window(), date)
     }
 
     pub fn verification_sources<'a>(
         &'a self,
         target: &'a Release,
     ) -> impl Iterator<Item = &'a Release> {
-        let extra_window = self
-            .extended_windows(target)
-            .filter_map(|change| change.window)
-            .max()
-            .unwrap_or(0);
-        // All windows count back from the same target, so the widest covers their union.
-        self.sources_in_window(target, self.upgrade.window.max(extra_window))
+        self.verification_sources_on(target, self.release_dates.get(target).copied())
     }
 
-    fn extended_windows<'a>(&'a self, target: &'a Release) -> impl Iterator<Item = &'a Change> {
+    pub fn verification_sources_on<'a>(
+        &'a self,
+        target: &'a Release,
+        date: Option<ReleaseDate>,
+    ) -> impl Iterator<Item = &'a Release> {
+        let default = self.default_window();
+        let overrides: Vec<_> = self
+            .override_windows(target)
+            .map(|c| self.window_for(c))
+            .collect();
+        // Each window covers a prefix of the same newest-first candidates.
+        self.source_candidates(target, date)
+            .take_while(move |&(_, index, age)| {
+                default.includes(index, age) || overrides.iter().any(|w| w.includes(index, age))
+            })
+            .map(|(release, _, _)| release)
+    }
+
+    fn override_windows<'a>(&'a self, target: &'a Release) -> impl Iterator<Item = &'a Change> {
         self.active_changes(target).filter(|change| {
             change.kind == ChangeKind::PersistedData
-                && self.window_for(change) > self.upgrade.window
+                && self.window_for(change) != self.default_window()
                 && change
                     .retired
                     .as_ref()
@@ -417,15 +711,23 @@ impl Policy {
         })
     }
 
-    pub fn verification_reasons(&self, source: &Release, target: &Release) -> Vec<String> {
+    pub fn verification_reasons(
+        &self,
+        source: &Release,
+        target: &Release,
+        date: Option<ReleaseDate>,
+    ) -> Vec<String> {
         let mut reasons = Vec::new();
-        if self.sources(target).any(|release| release == source) {
-            reasons.push(format!("default window ({})", self.upgrade.window));
+        if self
+            .sources_on(target, date)
+            .any(|release| release == source)
+        {
+            reasons.push(format!("default window ({})", self.default_window()));
         } else {
-            for change in self.extended_windows(target) {
+            for change in self.override_windows(target) {
                 let window = self.window_for(change);
                 if self
-                    .sources_in_window(target, window)
+                    .sources_in_window_on(target, window, date)
                     .any(|release| release == source)
                 {
                     reasons.push(format!("persisted-data window ({window}): {}", change.id));
@@ -446,6 +748,15 @@ impl Policy {
         self.sources_in_window(target, self.window_for(change))
     }
 
+    pub fn change_sources_on<'a>(
+        &'a self,
+        change: &Change,
+        target: &'a Release,
+        date: Option<ReleaseDate>,
+    ) -> impl Iterator<Item = &'a Release> {
+        self.sources_in_window_on(target, self.window_for(change), date)
+    }
+
     pub fn requiring_sources<'a>(
         &'a self,
         change: &'a Change,
@@ -462,9 +773,58 @@ impl Policy {
     }
 
     pub fn due_for_review(&self, change: &Change, target: &Release) -> bool {
+        self.due_for_review_on(change, target, self.release_dates.get(target).copied())
+    }
+
+    pub fn due_for_review_on(
+        &self,
+        change: &Change,
+        target: &Release,
+        date: Option<ReleaseDate>,
+    ) -> bool {
         &change.introduced <= target
             && change.retired.is_none()
-            && self.requiring_sources(change, target).next().is_none()
+            && self
+                .change_sources_on(change, target, date)
+                .all(|source| source > &change.last_legacy_writer)
+    }
+
+    /// Last day any candidate that needs this fallback remains inside its time window.
+    pub fn required_through(&self, change: &Change, target: &Release) -> Option<ReleaseDate> {
+        let Window::Days(days) = self.window_for(change) else {
+            return None;
+        };
+        let source = self
+            .source_candidates(target, None)
+            .map(|(source, _, _)| source)
+            .find(|source| *source <= &change.last_legacy_writer)?;
+        self.release_dates.get(source)?.checked_add_days(days)
+    }
+
+    pub fn window_timing(
+        &self,
+        change: &Change,
+        target: &Release,
+        date: Option<ReleaseDate>,
+    ) -> WindowTiming {
+        let timed = matches!(self.window_for(change), Window::Days(_));
+        let required_through = if change.retired.is_none() && &change.introduced <= target {
+            self.required_through(change, target)
+        } else {
+            None
+        };
+        let review_eligible_on = required_through.and_then(|date| date.checked_add_days(1));
+        WindowTiming {
+            as_of: date,
+            last_legacy_writer_date: timed
+                .then(|| self.release_dates.get(&change.last_legacy_writer).copied())
+                .flatten(),
+            required_through,
+            review_eligible_on,
+            days_remaining: review_eligible_on
+                .zip(date)
+                .map(|(review, date)| review.days_since(date).max(0)),
+        }
     }
 
     /// Whether an introduced change that is not retired by `target` still has a requiring source.

@@ -1,11 +1,17 @@
 use std::{path::Path, process::Command};
 
 use anyhow::{Context, Result, ensure};
-use goldfish::policy::{ChangeKind, Policy, Release};
+use goldfish::policy::{ChangeKind, Policy, Release, ReleaseDate};
 
 use crate::repository;
 
-pub fn run(root: &Path, policy: &Policy, target: &Release, publish: bool) -> Result<()> {
+pub fn run(
+    root: &Path,
+    policy: &Policy,
+    target: &Release,
+    date: Option<ReleaseDate>,
+    publish: bool,
+) -> Result<()> {
     let config = policy
         .github_issues
         .as_ref()
@@ -29,14 +35,14 @@ pub fn run(root: &Path, policy: &Policy, target: &Release, publish: bool) -> Res
     repository::check(policy, &markers, target)?;
     let candidates: Vec<_> = policy
         .active_changes(target)
-        .filter(|change| policy.due_for_review(change, target))
+        .filter(|change| policy.due_for_review_on(change, target, date))
         .collect();
     if candidates.is_empty() {
         println!("No fallbacks are due for removal review at {target}.");
         return Ok(());
     }
     let sources = policy
-        .verification_sources(target)
+        .verification_sources_on(target, date)
         .map(ToString::to_string)
         .collect::<Vec<_>>();
     let sources = if sources.is_empty() {
@@ -100,6 +106,12 @@ pub fn run(root: &Path, policy: &Policy, target: &Release, publish: bool) -> Res
             change.last_legacy_writer,
             change.reason
         );
+        let body = match date {
+            Some(date) => format!(
+                "{body}\nReview evaluated as of {date}. Run release checks against the planned retirement release.\n"
+            ),
+            None => body,
+        };
         if publish {
             let url = gh(
                 root,

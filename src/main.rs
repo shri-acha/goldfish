@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use goldfish::policy::{ChangeKind, Release};
+use goldfish::policy::{ChangeKind, Release, ReleaseDate, Window, WindowTiming};
 
 const STARTER: &str = r#"# Published releases, in order. Run goldfish release <version> after publication.
 releases = []
@@ -50,6 +50,8 @@ enum Action {
     RemovalPrs {
         #[arg(long)]
         target: Release,
+        #[arg(long)]
+        as_of: Option<ReleaseDate>,
         /// Publish from the current checkout of this origin branch
         #[arg(long, requires = "publish")]
         base_branch: Option<String>,
@@ -68,22 +70,31 @@ enum Action {
         base: String,
         #[arg(long)]
         target: Release,
+        #[arg(long)]
+        as_of: Option<ReleaseDate>,
     },
     /// Diagnose repository readiness without running verification hooks
     Doctor {
         /// Defaults to the latest published release
         #[arg(long)]
         target: Option<Release>,
+        #[arg(long)]
+        as_of: Option<ReleaseDate>,
     },
     /// Append a published release to goldfish.toml
     Release {
         /// Published stable version (for example, 1.2 or v1.2.3+42)
         version: Release,
+        /// Publication date (YYYY-MM-DD); required for time windows unless already recorded
+        #[arg(long)]
+        date: Option<ReleaseDate>,
     },
     /// Check source markers and verify introductions and retirements due in this release
     Check {
         #[arg(long)]
         target: Release,
+        #[arg(long)]
+        as_of: Option<ReleaseDate>,
         /// Commit whose policy is the baseline for PR checks
         #[arg(long)]
         base: Option<String>,
@@ -92,11 +103,16 @@ enum Action {
     Verify {
         #[arg(long)]
         target: Release,
+        #[arg(long)]
+        as_of: Option<ReleaseDate>,
     },
     /// Report which changes are still required or can be reviewed for retirement
     Status {
         #[arg(long)]
-        target: Release,
+        target: Option<Release>,
+        /// Evaluation date (YYYY-MM-DD)
+        #[arg(long)]
+        as_of: Option<ReleaseDate>,
         /// Run trusted project upgrade commands with the current checkout
         #[arg(long)]
         verify: bool,
@@ -112,7 +128,10 @@ enum Action {
         /// ID of the registered compatibility change
         id: String,
         #[arg(long)]
-        target: Release,
+        target: Option<Release>,
+        /// Evaluation date (YYYY-MM-DD)
+        #[arg(long)]
+        as_of: Option<ReleaseDate>,
         /// Emit a machine-readable explanation
         #[arg(long)]
         json: bool,
@@ -120,8 +139,17 @@ enum Action {
     /// Project when fallbacks first become due for removal review in upcoming releases
     Forecast {
         /// Number of upcoming releases to project (1-100)
-        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=i64::from(forecast::MAX_RELEASES)))]
-        next: u8,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=i64::from(forecast::MAX_RELEASES)))]
+        next: Option<u8>,
+        /// Forecast calendar expirations without assuming new releases
+        #[arg(long, conflicts_with_all = ["next", "every_days"], value_parser = clap::value_parser!(u32).range(1..))]
+        days: Option<u32>,
+        /// Days between projected releases, starting from the latest published release
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        every_days: Option<u32>,
+        /// Starting date for a calendar forecast (defaults to UTC today)
+        #[arg(long, requires = "days")]
+        as_of: Option<ReleaseDate>,
         /// Emit a machine-readable forecast
         #[arg(long)]
         json: bool,
@@ -132,6 +160,9 @@ enum Action {
         /// Published release to check (defaults to the latest entry in releases)
         #[arg(long)]
         target: Option<Release>,
+        /// Review date without --target (YYYY-MM-DD)
+        #[arg(long)]
+        as_of: Option<ReleaseDate>,
         /// Use gh to open issues that do not already exist
         #[arg(long)]
         publish: bool,
@@ -158,11 +189,12 @@ fn run(cli: Cli) -> Result<()> {
     if let Action::Retire(args) = cli.command {
         return args.run(&root);
     }
-    if let Action::Release { version } = cli.command {
-        return release::record(&root, version);
+    if let Action::Release { version, date } = cli.command {
+        return release::record(&root, version, date);
     }
     if let Action::RemovalPrs {
         target,
+        as_of,
         base_branch,
         ..
     } = cli.command
@@ -172,7 +204,8 @@ fn run(cli: Cli) -> Result<()> {
             .current_dir(root)
             .args(["-I", "-c", include_str!("removal_prs.py")])
             .arg(std::env::current_exe()?)
-            .arg(target.to_string());
+            .arg(target.to_string())
+            .arg(as_of.map_or_else(String::new, |date| date.to_string()));
         if let Some(base) = base_branch {
             engine.arg(base);
         }
@@ -185,32 +218,42 @@ fn run(cli: Cli) -> Result<()> {
         );
         return Ok(());
     }
-    let policy = repository::load(&root)?;
-    if let Action::Doctor { target } = cli.command {
-        return doctor::run(&root, &policy, target);
+    let mut policy = repository::load(&root)?;
+    if let Action::Doctor { target, as_of } = cli.command {
+        return doctor::run(&root, policy, target, as_of);
     }
-    if let Action::Forecast { next, json } = cli.command {
-        return forecast::run(policy, next.into(), json);
+    if let Action::Forecast {
+        next,
+        days,
+        every_days,
+        as_of,
+        json,
+    } = cli.command
+    {
+        return match days {
+            Some(days) => forecast::calendar(&policy, days, as_of, json),
+            None => forecast::run(policy, next.unwrap_or(4).into(), every_days, json),
+        };
     }
-    let target = &match &cli.command {
-        Action::Check { target, .. }
-        | Action::Diff { target, .. }
-        | Action::Verify { target }
-        | Action::Status { target, .. }
-        | Action::Explain { target, .. } => policy.release_line(target),
-        #[cfg(feature = "github-issues")]
-        Action::Issues { target, .. } => {
-            let latest = policy
-                .releases
-                .last()
-                .context("no published releases in goldfish.toml")?;
-            let target = policy.release_line(target.as_ref().unwrap_or(latest));
+    let (requested, as_of) = match &cli.command {
+        Action::Check { target, as_of, .. }
+        | Action::Diff { target, as_of, .. }
+        | Action::Verify { target, as_of } => (Some(target), *as_of),
+        Action::Status {
+            target,
+            as_of,
+            verify,
+            ..
+        } => {
             ensure!(
-                policy.releases.contains(&target),
-                "{target} is not listed as a published release in goldfish.toml"
+                !verify || target.is_some(),
+                "status --verify requires --target"
             );
-            target
+            (target.as_ref(), *as_of)
         }
+        Action::Explain { target, as_of, .. } => (target.as_ref(), *as_of),
+        #[cfg(feature = "github-issues")]
+        Action::Issues { target, as_of, .. } => (target.as_ref(), *as_of),
         Action::Init
         | Action::Doctor { .. }
         | Action::Add(_)
@@ -219,12 +262,32 @@ fn run(cli: Cli) -> Result<()> {
         | Action::RemovalPrs { .. }
         | Action::Forecast { .. } => unreachable!(),
     };
+    let target = &policy.release_line(
+        requested
+            .or(policy.releases.last())
+            .context("no published releases in goldfish.toml; supply --target")?,
+    );
+    #[cfg(feature = "github-issues")]
+    if matches!(cli.command, Action::Issues { .. }) {
+        ensure!(
+            policy.releases.contains(target),
+            "{target} is not listed as a published release in goldfish.toml"
+        );
+    }
     policy.validate_current_target(target)?;
+    let date = if matches!(cli.command, Action::Diff { .. }) {
+        policy.date_for_target(target, as_of)?
+    } else if requested.is_some() {
+        policy.set_target_date(target, as_of)?
+    } else {
+        policy.review_date(target, as_of)?
+    };
     match &cli.command {
         Action::Diff {
             base,
             target: requested,
-        } => diff::run(&root, base, &policy, requested)?,
+            ..
+        } => diff::run(&root, base, policy, requested, date.or(as_of))?,
         Action::Check { base, .. } => {
             if let Some(base) = base {
                 repository::compare_base(&root, base, &policy, target)?;
@@ -246,10 +309,12 @@ fn run(cli: Cli) -> Result<()> {
             review_only,
             json,
             ..
-        } => status(&root, &policy, target, *verify, *review_only, *json)?,
-        Action::Explain { id, json, .. } => explain::run(policy, id, target, *json)?,
+        } => status(&root, &policy, target, date, *verify, *review_only, *json)?,
+        Action::Explain { id, json, .. } => explain::run(policy, id, target, date, *json)?,
         #[cfg(feature = "github-issues")]
-        Action::Issues { publish, .. } => github_issues::run(&root, &policy, target, *publish)?,
+        Action::Issues { publish, .. } => {
+            github_issues::run(&root, &policy, target, date, *publish)?
+        }
         Action::Init
         | Action::Doctor { .. }
         | Action::Add(_)
@@ -261,19 +326,40 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct StatusEntry<'a> {
+    id: &'a str,
+    kind: ChangeKind,
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_days: Option<u32>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    timing: Option<WindowTiming>,
+    requiring_sources: Vec<String>,
+    locations: Vec<&'a String>,
+    action: String,
+    reason: &'a str,
+}
+
 fn status(
     root: &Path,
     policy: &goldfish::policy::Policy,
     target: &Release,
+    date: Option<ReleaseDate>,
     verify: bool,
     review_only: bool,
     json: bool,
 ) -> Result<()> {
     let sources = policy
-        .sources(target)
+        .sources_on(target, date)
         .map(ToString::to_string)
         .collect::<Vec<_>>();
     if !json {
+        if let Some(date) = date {
+            println!("Compatibility status as of {date}");
+        }
         println!(
             "Target {target}; default direct upgrade sources: {}",
             if sources.is_empty() {
@@ -301,8 +387,8 @@ fn status(
     if !json {
         println!("Supported verification sources ({verification_state}):");
     }
-    for source in policy.verification_sources(target) {
-        let reasons = policy.verification_reasons(source, target);
+    for source in policy.verification_sources_on(target, date) {
+        let reasons = policy.verification_reasons(source, target, date);
         if !json {
             println!("  {source}: {}", reasons.join("; "));
         }
@@ -313,13 +399,15 @@ fn status(
     }
     let mut entries = Vec::new();
     for change in policy.active_changes(target) {
-        let due = policy.due_for_review(change, target);
+        let due = policy.due_for_review_on(change, target, date);
         if review_only && !due {
             continue;
         }
         let id = &change.id;
+        let window = policy.window_for(change);
         let requiring = policy
-            .requiring_sources(change, target)
+            .change_sources_on(change, target, date)
+            .filter(|source| *source <= &change.last_legacy_writer)
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         let (state, action) = match &change.retired {
@@ -345,7 +433,13 @@ fn status(
             ),
             _ => (
                 "review",
-                "eligible by release window; verify a checkout with the fallback removed".into(),
+                format!(
+                    "eligible by {} window; verify a checkout with the fallback removed",
+                    match window {
+                        Window::Releases(_) => "release",
+                        Window::Days(_) => "time",
+                    }
+                ),
             ),
         };
         let locations: Vec<_> = markers
@@ -354,39 +448,59 @@ fn status(
             .flatten()
             .map(|m| &m.location)
             .collect();
+        let timing = policy.window_timing(change, target, date);
         if json {
-            entries.push(
-                serde_json::json!({"id": id, "kind": change.kind, "state": state,
-                "window": policy.window_for(change), "requiring_sources": requiring,
-                "locations": locations, "action": action, "reason": change.reason}),
-            );
+            let (window, window_days) = window.fields();
+            entries.push(StatusEntry {
+                id,
+                kind: change.kind,
+                state,
+                window,
+                window_days,
+                timing: window_days.map(|_| timing),
+                requiring_sources: requiring,
+                locations,
+                action,
+                reason: &change.reason,
+            });
         } else {
-            println!(
-                "{id}: {action}\n  Window: {}\n  {}",
-                policy.window_for(change),
-                change.reason
-            );
+            println!("{id}: {action}\n  Window: {window}\n  {}", change.reason);
+            print_window_timing(&timing);
             for location in locations {
                 println!("  {location}");
             }
         }
     }
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &serde_json::json!({"target": target, "sources": sources, "changes": entries,
-                    "verification": {"state": verification_state, "sources": verification_sources}})
-            )?
-        );
+        let mut report = serde_json::json!({"target": target, "sources": sources, "changes": entries,
+            "verification": {"state": verification_state, "sources": verification_sources}});
+        if let Some(date) = date {
+            report["as_of"] = serde_json::to_value(date)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else if review_only
         && !policy
             .active_changes(target)
-            .any(|c| policy.due_for_review(c, target))
+            .any(|c| policy.due_for_review_on(c, target, date))
     {
         println!("No fallbacks are due for removal review at {target}.");
     }
     Ok(())
+}
+
+fn print_window_timing(timing: &WindowTiming) {
+    if let Some(date) = timing.last_legacy_writer_date {
+        println!("  Last legacy writer published: {date}");
+    }
+    if let Some(date) = timing.required_through {
+        println!("  Required through: {date}");
+    }
+    if let Some(date) = timing.review_eligible_on {
+        println!("  Review eligible:  {date}");
+    }
+    if let Some(remaining) = timing.days_remaining {
+        println!("  Days until review: {remaining}");
+    }
 }
 
 fn main() -> std::process::ExitCode {

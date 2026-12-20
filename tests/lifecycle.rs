@@ -127,6 +127,217 @@ fn expect_failure(output: Output, message: &str) {
     );
 }
 
+const DATED_HISTORY: &str = r#"
+releases = ["1.1", "1.2"]
+[release_dates]
+"1.1" = "2024-02-28"
+"1.2" = "2024-02-29"
+"#;
+
+#[test]
+fn time_window_expires_without_a_release_but_published_checks_use_the_release_date() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let policy =
+        format!("{DATED_HISTORY}{BASE}{EXTERNAL_CHANGE}").replace("window = 2", "window_days = 2");
+    fs::write(root.join("goldfish.toml"), &policy).unwrap();
+    fs::write(root.join("fallback.py"), "# goldfish:compat old-client\n").unwrap();
+    let json = |args: &[&str]| -> serde_json::Value {
+        serde_json::from_str(&expect_success(goldfish(root, args))).unwrap()
+    };
+    let boundary = json(&["status", "--as-of", "2024-03-01", "--json"]);
+    let entry = &boundary["changes"][0];
+    assert_eq!(entry["state"], "required");
+    assert_eq!(entry["window_days"], 2);
+    assert_eq!(entry["required_through"], "2024-03-01");
+    assert_eq!(entry["review_eligible_on"], "2024-03-02");
+    assert_eq!(entry["days_remaining"], 1);
+    let after = json(&["status", "--review-only", "--as-of", "2024-03-02", "--json"]);
+    assert_eq!(after["target"], "1.2.0");
+    assert_eq!(after["changes"][0]["id"], "old-client");
+    let published = json(&["status", "--target", "1.2", "--json"]);
+    assert_eq!(published["as_of"], "2024-02-29");
+    assert_eq!(published["changes"][0]["state"], "required");
+    expect_failure(
+        goldfish(
+            root,
+            &["status", "--target", "1.2", "--as-of", "2024-03-02"],
+        ),
+        "must match the date recorded",
+    );
+    let explained = json(&["explain", "old-client", "--as-of", "2024-03-01", "--json"]);
+    assert_eq!(explained["review_eligible_on"], "2024-03-02");
+    let calendar = json(&["forecast", "--days", "1", "--as-of", "2024-03-01", "--json"]);
+    assert_eq!(
+        calendar["dates"],
+        serde_json::json!([{"date": "2024-03-02", "newly_eligible": ["old-client"]}])
+    );
+    let simulated = json(&["forecast", "--next", "2", "--every-days", "1", "--json"]);
+    assert_eq!(
+        simulated["releases"][0]["newly_eligible"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        simulated["releases"][1]["newly_eligible"],
+        serde_json::json!(["old-client"])
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("goldfish.toml")).unwrap(),
+        policy
+    );
+}
+
+#[test]
+fn timed_retirement_records_the_date_and_revalidates_it_at_publication() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let path = root.join("goldfish.toml");
+    let policy = format!("{DATED_HISTORY}{BASE}{EXTERNAL_CHANGE}")
+        .replace("window = 2", "window_days = 2")
+        .replace(
+            "[compat]",
+            "[compat]\nrequire_external_consumer_window = true",
+        );
+    fs::write(&path, policy).unwrap();
+    commit(root);
+    let retire = [
+        "retire",
+        "old-client",
+        "--target",
+        "1.3",
+        "--evidence",
+        "https://example.com/approval",
+        "--as-of",
+    ];
+    expect_failure(
+        goldfish(root, &[retire.as_slice(), &["2024-03-01"]].concat()),
+        "a supported source still needs",
+    );
+    expect_success(goldfish(
+        root,
+        &[retire.as_slice(), &["2024-03-02"]].concat(),
+    ));
+    expect_success(goldfish(
+        root,
+        &["check", "--target", "1.3", "--base", "HEAD"],
+    ));
+    let planned = fs::read_to_string(&path).unwrap();
+    expect_failure(
+        goldfish(root, &["release", "1.3", "--date", "2024-03-01"]),
+        "a supported source still needs",
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), planned);
+    expect_success(goldfish(root, &["release", "1.3", "--date", "2024-03-03"]));
+    commit(root);
+    let published = fs::read_to_string(&path).unwrap();
+    fs::write(&path, published.replace("2024-02-28", "2024-02-27")).unwrap();
+    expect_failure(
+        goldfish(root, &["check", "--target", "1.3", "--base", "HEAD"]),
+        "publication date cannot change",
+    );
+    fs::write(&path, published.replace("2024-03-03", "2024-03-01")).unwrap();
+    expect_failure(
+        goldfish(root, &["check", "--target", "1.4", "--as-of", "2024-04-01"]),
+        "cannot retire in 1.3.0",
+    );
+}
+
+#[test]
+fn time_windows_require_complete_ordered_history_and_verification_combines_overrides() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let path = root.join("goldfish.toml");
+    fs::write(&path, format!("releases = [\"1.1\", \"1.2\"]\n{BASE}")).unwrap();
+    expect_success(goldfish(root, &["release", "1.2", "--date", "2024-03-01"]));
+    expect_failure(
+        goldfish(root, &["release", "1.1", "--date", "2024-03-02"]),
+        "nondecreasing",
+    );
+    expect_success(goldfish(root, &["release", "1.1", "--date", "2024-02-29"]));
+    let complete = fs::read_to_string(&path)
+        .unwrap()
+        .replace("window = 2", "window_days = 1");
+    for (invalid, message) in [
+        (
+            complete.replace("\"1.1.0\" = \"2024-02-29\"\n", ""),
+            "requires a date",
+        ),
+        (
+            complete.replace("2024-02-29", "2023-02-29"),
+            "invalid Goldfish policy",
+        ),
+        (
+            complete.replace("window_days = 1", "window_days = 0"),
+            "must be positive",
+        ),
+        (
+            complete.replace("window_days = 1", "window_days = 1\nwindow = 2"),
+            "exactly one",
+        ),
+    ] {
+        fs::write(&path, invalid).unwrap();
+        expect_failure(goldfish(root, &["status", "--target", "1.2"]), message);
+    }
+    fs::write(&path, format!("{complete}\n{CHANGE}window = 2\n")).unwrap();
+    let args = [
+        "status",
+        "--target",
+        "1.3",
+        "--as-of",
+        "2024-03-02",
+        "--json",
+    ];
+    let report: serde_json::Value =
+        serde_json::from_str(&expect_success(goldfish(root, &args))).unwrap();
+    assert_eq!(report["sources"], serde_json::json!(["1.2.0"]));
+    assert_eq!(
+        report["verification"]["sources"][1],
+        serde_json::json!({"source":"1.1.0","reasons":["persisted-data window (2): workflow-step"]})
+    );
+    fs::write(&path, format!("{complete}\n{CHANGE}window_days = 2\n")).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&expect_success(goldfish(root, &args))).unwrap();
+    assert_eq!(
+        report["verification"]["sources"][1]["reasons"],
+        serde_json::json!(["persisted-data window (2 days): workflow-step"])
+    );
+}
+
+#[test]
+fn expired_time_windows_still_verify_rejections_and_legacy_witnesses() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    tag_writers(root);
+    let policy = format!("{DATED_HISTORY}{BASE}{CHANGE}").replace("window = 2", "window_days = 1");
+    fs::write(root.join("goldfish.toml"), policy).unwrap();
+    fs::write(
+        root.join("workflows.sh"),
+        r#"# goldfish:compat workflow-step
+set -eu
+data="$GOLDFISH_WORK_DIR/workflow"
+case "$1" in
+  prepare) sh "$GOLDFISH_SOURCE_DIR/write-workflow.sh" "$data" ;;
+  upgrade) echo 'unsupported upgrade source' >&2; exit 42 ;;
+  legacy) grep -qw check-cameras "$data" ;;
+  snapshot) cat "$data" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    let output = expect_success(goldfish(
+        root,
+        &["verify", "--target", "1.3", "--as-of", "2024-03-03"],
+    ));
+    assert!(output.contains("Confirmed legacy data for workflow-step from 1.1.0"));
+    assert!(output.contains("Verified rejection of 1.1.0 -> 1.3.0"));
+    assert!(output.contains("Verified rejection of 1.2.0 -> 1.3.0"));
+}
+
 #[test]
 fn diff_reports_working_tree_markers_and_policy_impact_without_enforcing_base() {
     let repo = tempfile::tempdir().unwrap();
@@ -1039,10 +1250,13 @@ fn release_appends_to_the_history_and_leaves_other_policy_text_intact() {
     let path = root.join("goldfish.toml");
     expect_success(goldfish(root, &["init"]));
     let starter = fs::read_to_string(&path).unwrap();
-    expect_success(goldfish(root, &["release", "v1.1"]));
+    expect_success(goldfish(root, &["release", "v1.1", "--date", "2026-01-01"]));
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
-        starter.replace("releases = []", r#"releases = ["1.1.0"]"#)
+        format!(
+            "{}\n[release_dates]\n\"1.1.0\" = \"2026-01-01\"\n",
+            starter.replace("releases = []", r#"releases = ["1.1.0"]"#)
+        )
     );
 
     let original = starter.replace(
@@ -1050,11 +1264,11 @@ fn release_appends_to_the_history_and_leaves_other_policy_text_intact() {
         "'releases' = [\r\n  '1.1', # first release\r\n] # published versions",
     );
     fs::write(&path, &original).unwrap();
-    expect_success(goldfish(root, &["release", "1.3"]));
+    expect_success(goldfish(root, &["release", "1.3", "--date", "2026-02-01"]));
     let updated = original.replace(
         "] # published versions",
         "  \"1.3.0\",\r\n] # published versions",
-    );
+    ) + "\n[release_dates]\n\"1.3.0\" = \"2026-02-01\"\n";
     assert_eq!(fs::read_to_string(&path).unwrap(), updated);
 
     expect_success(goldfish(root, &["release", "v1.1.0"]));
@@ -1087,8 +1301,8 @@ fn release_appends_to_the_history_and_leaves_other_policy_text_intact() {
 #[test]
 fn stable_build_metadata_does_not_create_compatibility_releases() {
     for (unit, first, after_patch) in [
-        ("minor", r#"["1.2.0"]"#, r#"["1.2.0"]"#),
-        ("patch", r#"["1.2.3"]"#, r#"["1.2.3", "1.2.4"]"#),
+        ("minor", "1.2.0", vec!["1.2.0"]),
+        ("patch", "1.2.3", vec!["1.2.3", "1.2.4"]),
     ] {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
@@ -1101,11 +1315,13 @@ fn stable_build_metadata_does_not_create_compatibility_releases() {
         fs::write(&path, &starter).unwrap();
 
         expect_success(goldfish(root, &["release", "v1.2.3+ci.42"]));
+        let recorded = fs::read_to_string(&path).unwrap();
+        let policy = goldfish::policy::Policy::parse(&recorded).unwrap();
+        let now = goldfish::policy::ReleaseDate::today();
+        let stored = policy.release_dates[&first.parse().unwrap()];
+        assert!((0..=1).contains(&now.days_since(stored)));
         expect_success(goldfish(root, &["release", "1.2.3+43"]));
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            starter.replace("[]", first)
-        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), recorded);
 
         expect_success(goldfish(root, &["release", "1.2.4+44"]));
         expect_failure(
@@ -1114,8 +1330,13 @@ fn stable_build_metadata_does_not_create_compatibility_releases() {
         );
         expect_failure(goldfish(root, &["release", "1.3.0+"]), "invalid value");
         assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            starter.replace("[]", after_patch)
+            goldfish::policy::Policy::parse(&fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .releases
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            after_patch
         );
 
         let plain = expect_success(goldfish(root, &["status", "--target", "1.3", "--json"]));
@@ -1227,6 +1448,21 @@ fi
     assert!(!root.join("issue-key").exists());
 
     let publish = ["--target", "1.4", "--publish"];
+    assert!(expect_success(issue_command(&publish)).contains("/issues/42"));
+    assert!(expect_success(issue_command(&publish)).contains("issue already exists"));
+
+    fs::remove_file(root.join("issue-key")).unwrap();
+    fs::write(
+        root.join("goldfish.toml"),
+        format!("releases = [\"1.1\", \"1.2\", \"1.3\"]\n[release_dates]\n\"1.1\" = \"2024-02-28\"\n\"1.2\" = \"2024-02-29\"\n\"1.3\" = \"2024-03-01\"\n{policy}")
+            .replace("window = 2", "window_days = 2"),
+    ).unwrap();
+    assert!(
+        expect_success(issue_command(&["--as-of", "2024-03-01", "--publish"]))
+            .contains("No fallbacks")
+    );
+    assert!(!root.join("issue-key").exists());
+    let publish = ["--as-of", "2024-03-02", "--publish"];
     assert!(expect_success(issue_command(&publish)).contains("/issues/42"));
     assert!(expect_success(issue_command(&publish)).contains("issue already exists"));
 }

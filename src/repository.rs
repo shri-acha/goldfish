@@ -99,6 +99,14 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
         policy.releases.starts_with(&previous.releases),
         "published release history must be append-only"
     );
+    for (release, date) in &previous.release_dates {
+        if previous.releases.contains(release) {
+            ensure!(
+                policy.release_dates.get(release) == Some(date),
+                "{release}: recorded publication date cannot change"
+            );
+        }
+    }
     let retirement = policy.changes.iter().any(|change| {
         change.retired.as_ref() == Some(target)
             && !previous
@@ -114,6 +122,16 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
         ensure!(
             policy.releases == previous.releases,
             "record newly published releases separately from a compatibility retirement"
+        );
+        ensure!(
+            previous
+                .release_dates
+                .iter()
+                .all(|(release, date)| policy.release_dates.get(release) == Some(date))
+                && policy.release_dates.keys().all(
+                    |release| release == target || previous.release_dates.contains_key(release)
+                ),
+            "change release dates separately from a compatibility retirement"
         );
         ensure!(
             policy.verification == previous.verification,
@@ -140,7 +158,7 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
         );
         if retirement {
             ensure!(
-                old.window == current.window,
+                old.window == current.window && old.window_days == current.window_days,
                 "{}: change its window separately from a compatibility retirement",
                 old.id
             );
@@ -164,6 +182,15 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
                 "{}: recorded retirement evidence cannot be changed",
                 old.id
             );
+            if let Some(release) = &old.retired
+                && let Some(date) = previous.release_dates.get(release)
+                && !policy.releases.contains(release)
+            {
+                ensure!(
+                    policy.release_dates.get(release) == Some(date),
+                    "{release}: recorded retirement date may only change when publishing the release"
+                );
+            }
         }
     }
     for current in &policy.changes {
