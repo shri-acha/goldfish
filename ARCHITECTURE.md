@@ -4,13 +4,7 @@ Goldfish reads a repository's compatibility policy, checks the code marked by th
 
 ## Commands and components
 
-| Component | What it does |
-| --- | --- |
-| [`src/main.rs`](src/main.rs) | Handles CLI commands and selects the target release. `init` writes a starter policy; `retire` records a retirement; `status` reports defaults and per-change decisions; `check` checks the policy and markers and runs tests for persisted-data entries introduced or retired in the target; `verify` runs the configured tests explicitly. `status --verify` runs them too. |
-| [`src/policy.rs`](src/policy.rs) | Parses `goldfish.toml`, validates release history and change entries, and calculates upgrade sources and retirement eligibility. |
-| [`src/repository.rs`](src/repository.rs) | Reads the policy from Git, compares it with `--base`, and checks marker comments in the working tree. |
-| [`src/verify.rs`](src/verify.rs) | Prepares fixtures from tagged releases and checks successful upgrades, retries, and rejected upgrades. |
-| [`src/github_issues.rs`](src/github_issues.rs) | Previews or opens removal-review issues using `gh`. Enabled with the `github-issues` Cargo feature. |
+For CLI command examples, see the [README quickstart](README.md#try-it). For implementation ownership and callers, see [policy and command routing](src/CONTEXT.md#policy-and-command-routing).
 
 Commands look for `goldfish.toml` in the current repository. Use `--root <path>` to point them at another checkout. Targets can be the latest published release or a newer planned release; use the matching checkout when checking an older release. `issues` only accepts a published release listed in the policy.
 
