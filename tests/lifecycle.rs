@@ -1052,7 +1052,11 @@ fn change_window_overrides_retirement_without_dropping_global_verification() {
 
     fs::write(&fallback, "// goldfish:compat workflow-step\n").unwrap();
     write_policy(root, releases, CHANGE, "window = 1\n");
-    expect_success(goldfish(root, &check));
+    // Narrowing the window makes the fallback due, which fails check by default.
+    expect_failure(
+        goldfish(root, &check),
+        "workflow-step: remove the fallback and run goldfish retire workflow-step --target 1.3.0",
+    );
     commit(root);
     fs::remove_file(fallback).unwrap();
     write_policy(root, releases, CHANGE, retirement);
@@ -1813,4 +1817,303 @@ window = 3
     assert_eq!(report["allow_skipped_releases"], false);
     assert_eq!(report["projected_review"], "1.0.2");
     assert_eq!(report["window_required_for_retirement"], true);
+}
+
+const DUE_CHANGES: &str = r#"
+[[change]]
+id = "old-client"
+kind = "external-consumer"
+introduced = "1.2"
+last_legacy_writer = "1.1"
+reason = "Old clients send the retired request format."
+
+[[change]]
+id = "old-header"
+kind = "external-consumer"
+introduced = "1.2"
+last_legacy_writer = "1.1"
+reason = "Old proxies send the retired header."
+
+[[change]]
+id = "recent-client"
+kind = "external-consumer"
+introduced = "1.3"
+last_legacy_writer = "1.2"
+reason = "Clients from 1.2 send the previous request format."
+"#;
+
+fn with_on_due(policy: &str, on_due: Option<&str>) -> String {
+    match on_due {
+        Some(value) => policy.replace("[compat]\n", &format!("[compat]\non_due = {value}\n")),
+        None => policy.to_owned(),
+    }
+}
+
+/// Write a policy with three published releases and markers for every change in DUE_CHANGES.
+fn due_repository(on_due: Option<&str>) -> tempfile::TempDir {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let policy = format!("releases = [\"1.1\", \"1.2\", \"1.3\"]\n{BASE}{DUE_CHANGES}");
+    fs::write(root.join("goldfish.toml"), with_on_due(&policy, on_due)).unwrap();
+    for id in ["old-client", "old-header", "recent-client"] {
+        fs::write(
+            root.join(format!("{id}.py")),
+            format!("# goldfish:compat {id}\n"),
+        )
+        .unwrap();
+    }
+    repo
+}
+
+fn goldfish_actions(root: &Path, args: &[&str], actions: bool) -> Output {
+    let fixtures = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_goldfish"));
+    command
+        .env("TMPDIR", fixtures.path())
+        .env_remove("GITHUB_ACTIONS");
+    if actions {
+        command.env("GITHUB_ACTIONS", "true");
+    }
+    command.arg("--root").arg(root).args(args).output().unwrap()
+}
+
+fn expect_due_failure(output: Output, due: &[&str], not_due: &[&str]) -> String {
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        !output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(!stdout.contains("Compatibility policy passed"), "{stdout}");
+    assert!(stderr.contains("due for removal review"), "{stderr}");
+    for id in due {
+        assert!(
+            stderr.contains(&format!("{id}: remove the fallback")),
+            "expected {id} in {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("goldfish retire {id}")),
+            "expected retire action for {id} in {stderr}"
+        );
+    }
+    for id in not_due {
+        assert!(!stderr.contains(id), "unexpected {id} in {stderr}");
+    }
+    stderr
+}
+
+#[test]
+fn check_fails_by_default_for_every_due_fallback_at_the_release_boundary() {
+    for on_due in [None, Some("\"fail\"")] {
+        let repo = due_repository(on_due);
+        let root = repo.path();
+        // At 1.3 the two-release window still includes 1.1, so nothing is due yet.
+        let passed = expect_success(goldfish_actions(root, &["check", "--target", "1.3"], false));
+        assert!(passed.contains("Compatibility policy passed for 1.3.0"));
+        // At 1.4 the window is 1.3 and 1.2: both 1.1 fallbacks are due, 1.2 is still needed.
+        let stderr = expect_due_failure(
+            goldfish_actions(root, &["check", "--target", "1.4"], false),
+            &["old-client", "old-header"],
+            &["recent-client"],
+        );
+        assert!(stderr.contains("2 fallbacks due for removal review at 1.4.0"));
+        assert!(stderr.contains("on_due = \"warn\""));
+        // The Actions environment does not change fail mode's exit status.
+        expect_due_failure(
+            goldfish_actions(root, &["check", "--target", "1.4"], true),
+            &["old-client", "old-header"],
+            &["recent-client"],
+        );
+        // Once 1.4 is published, the window at 1.5 is 1.4 and 1.3 and the 1.2 fallback is due.
+        expect_success(goldfish(root, &["release", "1.4"]));
+        expect_due_failure(
+            goldfish_actions(root, &["check", "--target", "1.5"], false),
+            &["old-client", "old-header", "recent-client"],
+            &[],
+        );
+    }
+}
+
+#[test]
+fn check_warns_for_due_fallbacks_when_the_project_opts_in() {
+    let repo = due_repository(Some("\"warn\""));
+    let root = repo.path();
+    let output = goldfish_actions(root, &["check", "--target", "1.4"], false);
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    let stdout = expect_success(output);
+    assert!(stdout.contains("Compatibility policy passed for 1.4.0"));
+    assert!(!stdout.contains("::warning"), "{stdout}");
+    for id in ["old-client", "old-header"] {
+        assert!(
+            stderr.contains(&format!(
+                "warning: {id} is due for removal review at 1.4.0; remove the fallback and run goldfish retire {id} --target 1.4.0"
+            )),
+            "{stderr}"
+        );
+    }
+    assert!(!stderr.contains("recent-client"), "{stderr}");
+
+    let output = goldfish_actions(root, &["check", "--target", "1.4"], true);
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    let stdout = expect_success(output);
+    assert!(stdout.contains("Compatibility policy passed for 1.4.0"));
+    for id in ["old-client", "old-header"] {
+        assert!(
+            stderr.contains(&format!("warning: {id} is due")),
+            "{stderr}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "::warning title=Goldfish due fallback::{id} is due for removal review at 1.4.0; remove the fallback and run goldfish retire {id} --target 1.4.0\n"
+            )),
+            "{stdout}"
+        );
+    }
+    assert!(!stdout.contains("recent-client"), "{stdout}");
+    // No annotation while nothing is due.
+    let quiet = expect_success(goldfish_actions(root, &["check", "--target", "1.3"], true));
+    assert!(!quiet.contains("::warning"), "{quiet}");
+}
+
+#[test]
+fn warn_mode_still_fails_unrelated_violations() {
+    let repo = due_repository(Some("\"warn\""));
+    let root = repo.path();
+    fs::remove_file(root.join("recent-client.py")).unwrap();
+    expect_failure(
+        goldfish_actions(root, &["check", "--target", "1.4"], true),
+        "recent-client: missing marker",
+    );
+    fs::write(
+        root.join("recent-client.py"),
+        "# goldfish:compat recent-client\n",
+    )
+    .unwrap();
+    commit(root);
+    let path = root.join("goldfish.toml");
+    let policy = fs::read_to_string(&path).unwrap();
+    let header = policy.find("[[change]]\nid = \"old-header\"").unwrap();
+    let recent = policy.find("[[change]]\nid = \"recent-client\"").unwrap();
+    fs::write(&path, format!("{}{}", &policy[..header], &policy[recent..])).unwrap();
+    fs::remove_file(root.join("old-header.py")).unwrap();
+    expect_failure(
+        goldfish_actions(root, &["check", "--target", "1.4", "--base", "HEAD"], true),
+        "old-header: declaration removed",
+    );
+}
+
+#[test]
+fn retired_fallbacks_leave_the_due_list() {
+    let repo = due_repository(None);
+    let root = repo.path();
+    fs::remove_file(root.join("old-client.py")).unwrap();
+    expect_success(goldfish(
+        root,
+        &[
+            "retire",
+            "old-client",
+            "--target",
+            "1.4",
+            "--evidence",
+            "https://example.com/approval",
+        ],
+    ));
+    expect_due_failure(
+        goldfish_actions(root, &["check", "--target", "1.4"], false),
+        &["old-header"],
+        &["old-client", "recent-client"],
+    );
+    fs::remove_file(root.join("old-header.py")).unwrap();
+    expect_success(goldfish(
+        root,
+        &[
+            "retire",
+            "old-header",
+            "--target",
+            "1.4",
+            "--evidence",
+            "https://example.com/approval",
+        ],
+    ));
+    let passed = expect_success(goldfish_actions(root, &["check", "--target", "1.4"], false));
+    assert!(passed.contains("Compatibility policy passed for 1.4.0"));
+}
+
+#[test]
+fn day_window_due_check_follows_the_evaluation_date() {
+    for (on_due, warn) in [(None, false), (Some("\"warn\""), true)] {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-q"]);
+        let policy = format!("{DATED_HISTORY}{BASE}{EXTERNAL_CHANGE}")
+            .replace("window = 2", "window_days = 2");
+        fs::write(root.join("goldfish.toml"), with_on_due(&policy, on_due)).unwrap();
+        fs::write(root.join("fallback.py"), "# goldfish:compat old-client\n").unwrap();
+        // 1.1 was published on 2024-02-28 and is supported through day 2.
+        let output = goldfish_actions(
+            root,
+            &["check", "--target", "1.3", "--as-of", "2024-03-01"],
+            true,
+        );
+        let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+        let stdout = expect_success(output);
+        assert!(stdout.contains("Compatibility policy passed for 1.3.0"));
+        assert!(!stdout.contains("::warning") && !stderr.contains("old-client"));
+        let due = ["check", "--target", "1.3", "--as-of", "2024-03-02"];
+        if warn {
+            let output = goldfish_actions(root, &due, true);
+            let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+            let stdout = expect_success(output);
+            assert!(stderr.contains("warning: old-client is due for removal review at 1.3.0"));
+            assert!(stdout.contains("::warning title=Goldfish due fallback::old-client is due"));
+            assert!(stdout.contains("Compatibility policy passed for 1.3.0"));
+        } else {
+            let stderr =
+                expect_due_failure(goldfish_actions(root, &due, false), &["old-client"], &[]);
+            assert!(stderr.contains("1 fallback due for removal review at 1.3.0"));
+        }
+        // The release date, not --as-of, decides a published target.
+        expect_success(goldfish_actions(root, &["check", "--target", "1.2"], false));
+    }
+}
+
+#[test]
+fn invalid_on_due_settings_are_rejected() {
+    for value in ["\"ignore\"", "\"Warn\"", "true", "1"] {
+        let repo = due_repository(Some(value));
+        let root = repo.path();
+        let output = goldfish_actions(root, &["check", "--target", "1.3"], false);
+        let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+        expect_failure(output, "invalid Goldfish policy");
+        assert!(stderr.contains("on_due"), "{stderr}");
+        expect_failure(
+            goldfish(root, &["status", "--target", "1.3"]),
+            "invalid Goldfish policy",
+        );
+    }
+}
+
+#[test]
+fn informational_commands_ignore_the_due_policy() {
+    let repo = due_repository(None);
+    let root = repo.path();
+    let review = expect_success(goldfish(
+        root,
+        &["status", "--target", "1.4", "--review-only"],
+    ));
+    assert!(review.contains("old-client") && review.contains("old-header"));
+    assert!(!review.contains("recent-client"));
+    let explained = expect_success(goldfish(
+        root,
+        &["explain", "old-client", "--target", "1.4"],
+    ));
+    assert!(explained.contains("old-client"));
+    expect_success(goldfish(root, &["forecast", "--next", "2"]));
+    expect_success(goldfish(root, &["doctor", "--target", "1.4"]));
+    commit(root);
+    expect_success(goldfish(
+        root,
+        &["diff", "--base", "HEAD", "--target", "1.4"],
+    ));
 }
