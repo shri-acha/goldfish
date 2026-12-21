@@ -75,7 +75,9 @@ goldfish: 1 fallback due for removal review at 1.4.0:
   old-name-field: remove the fallback and run goldfish retire old-name-field --target 1.4.0
 ```
 
-This is the default. Marker, base and upgrade verification checks still run first. Informational commands such as `status`, `explain`, `forecast` and `doctor`, and `verify`, report due fallbacks without failing. To report due fallbacks as warnings and let `check` pass, add `on_due` to the existing `[compat]` table:
+Being due does not waive sign-off: `old-name-field` is an external-consumer change, so add `--evidence <sign-off link>` to that `retire` command unless the sign-off link is already recorded. See the full retirement example below.
+
+Failing is the default. Marker, base and upgrade verification checks still run first. Informational commands such as `status`, `explain`, `forecast` and `doctor` report due fallbacks without failing. `verify` is separate: it checks markers and runs upgrade verification, but neither lists due IDs nor applies `on_due`. Only `check` enforces `on_due`. To report due fallbacks as warnings and let `check` pass, add `on_due` to the existing `[compat]` table:
 
 ```toml
 [compat]
