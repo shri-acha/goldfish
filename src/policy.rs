@@ -187,6 +187,19 @@ pub struct CompatPolicy {
     pub require_eager_migration: bool,
     #[serde(default)]
     pub require_external_consumer_window: bool,
+    /// How `goldfish check` treats unretired fallbacks that are due for removal review.
+    #[serde(default)]
+    pub on_due: DuePolicy,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DuePolicy {
+    /// Fail the check until every due fallback is removed and retired.
+    #[default]
+    Fail,
+    /// Report due fallbacks as warnings and let the check pass.
+    Warn,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, clap::ValueEnum, PartialEq)]
@@ -787,6 +800,16 @@ impl Policy {
             && self
                 .change_sources_on(change, target, date)
                 .all(|source| source > &change.last_legacy_writer)
+    }
+
+    /// Unretired changes due for removal review at `target` on `date`, in declaration order.
+    pub fn due_changes<'a>(
+        &'a self,
+        target: &'a Release,
+        date: Option<ReleaseDate>,
+    ) -> impl Iterator<Item = &'a Change> {
+        self.active_changes(target)
+            .filter(move |change| self.due_for_review_on(change, target, date))
     }
 
     /// Last day any candidate that needs this fallback remains inside its time window.

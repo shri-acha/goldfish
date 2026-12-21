@@ -68,6 +68,26 @@ goldfish status --target 1.4 --review-only
 
 Goldfish lists `old-name-field` for review.
 
+`goldfish check --target 1.4` now fails until the fallback is removed and retired. It lists every due ID with the action to take:
+
+```text
+goldfish: 1 fallback due for removal review at 1.4.0:
+  old-name-field: remove the fallback and run goldfish retire old-name-field --target 1.4.0
+```
+
+Being due does not waive sign-off: `old-name-field` is an external-consumer change, so add `--evidence <sign-off link>` to that `retire` command unless the sign-off link is already recorded. See the full retirement example below.
+
+Failing is the default. Marker, base and upgrade verification checks still run first. Informational commands such as `status`, `explain`, `forecast` and `doctor` report due fallbacks without failing. `verify` is separate: it checks markers and runs upgrade verification, but neither lists due IDs nor applies `on_due`. Only `check` enforces `on_due`. To report due fallbacks as warnings and let `check` pass, add `on_due` to the existing `[compat]` table:
+
+```toml
+[compat]
+require_marker = true
+require_eager_migration = true
+on_due = "warn"  # default: "fail"
+```
+
+In warn mode, `check` prints a warning per due ID to stderr. When `GITHUB_ACTIONS=true`, it also prints a `::warning` annotation to stdout. Any other violation still fails the check. `on_due` accepts only `"fail"` and `"warn"`.
+
 By default, sign-off also permits early retirement. To enforce the window, set `require_external_consumer_window = true` in the existing `[compat]` table. In this example, Goldfish then rejects retirement at `1.3` even with sign-off, and still requires sign-off at `1.4`.
 
 Once a maintainer signs off, remove the fallback and its marker, then record the retirement. Replace the example URL with the actual sign-off link:

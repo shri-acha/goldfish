@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use goldfish::policy::{ChangeKind, Release, ReleaseDate, Window, WindowTiming};
+use goldfish::policy::{ChangeKind, DuePolicy, Policy, Release, ReleaseDate, Window, WindowTiming};
 
 const STARTER: &str = r#"# Published releases, in order. Run goldfish release <version> after publication.
 releases = []
@@ -298,6 +298,7 @@ fn run(cli: Cli) -> Result<()> {
             }) {
                 verify::run(&root, &policy, target, &mut std::io::stdout())?;
             }
+            enforce_due(&policy, target, date)?;
             println!("Compatibility policy passed for {target}");
         }
         Action::Verify { .. } => {
@@ -326,6 +327,64 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+/// Apply `[compat] on_due` to unretired fallbacks due for removal review at `target`.
+fn enforce_due(policy: &Policy, target: &Release, date: Option<ReleaseDate>) -> Result<()> {
+    let due: Vec<_> = policy.due_changes(target, date).collect();
+    if due.is_empty() {
+        return Ok(());
+    }
+    let action =
+        |id: &str| format!("remove the fallback and run goldfish retire {id} --target {target}");
+    match policy.compat.on_due {
+        DuePolicy::Fail => {
+            let count = due.len();
+            let mut message = format!(
+                "{count} fallback{} due for removal review at {target}:",
+                if count == 1 { "" } else { "s" }
+            );
+            for change in &due {
+                message.push_str(&format!("\n  {}: {}", change.id, action(&change.id)));
+            }
+            message.push_str(
+                "\nSet on_due = \"warn\" in [compat] to report due fallbacks without failing.",
+            );
+            anyhow::bail!(message)
+        }
+        DuePolicy::Warn => {
+            let actions = std::env::var_os("GITHUB_ACTIONS").is_some_and(|value| value == "true");
+            for change in &due {
+                let warning = format!(
+                    "{} is due for removal review at {target}; {}",
+                    change.id,
+                    action(&change.id)
+                );
+                eprintln!("warning: {warning}");
+                if actions {
+                    println!(
+                        "::warning title={}::{}",
+                        escape_property("Goldfish due fallback"),
+                        escape_data(&warning)
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Escape a GitHub Actions workflow command message.
+fn escape_data(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+/// Escape a GitHub Actions workflow command property value.
+fn escape_property(value: &str) -> String {
+    escape_data(value).replace(':', "%3A").replace(',', "%2C")
+}
+
 #[derive(serde::Serialize)]
 struct StatusEntry<'a> {
     id: &'a str,
@@ -345,7 +404,7 @@ struct StatusEntry<'a> {
 
 fn status(
     root: &Path,
-    policy: &goldfish::policy::Policy,
+    policy: &Policy,
     target: &Release,
     date: Option<ReleaseDate>,
     verify: bool,
@@ -509,4 +568,15 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{escape_data, escape_property};
+
+    #[test]
+    fn escapes_workflow_command_values() {
+        assert_eq!(escape_data("50% done\r\nnext"), "50%25 done%0D%0Anext");
+        assert_eq!(escape_property("a:b,c%\n"), "a%3Ab%2Cc%25%0A");
+    }
 }
