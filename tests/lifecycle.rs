@@ -810,6 +810,149 @@ fn strict_external_consumer_retirement_requires_clear_window_and_signoff() {
 }
 
 #[test]
+fn metric_window_requires_a_passing_observation_for_the_retirement_target() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let config = root.join("goldfish.toml");
+    fs::write(
+        &config,
+        format!("releases = ['1.1', '1.2']\nchange = []\n{BASE}on_due = 'warn'\n"),
+    )
+    .unwrap();
+    expect_success(goldfish(
+        root,
+        &[
+            "add",
+            "legacy-mobile",
+            "--kind",
+            "external-consumer",
+            "--introduced",
+            "1.2",
+            "--last-legacy-writer",
+            "1.1",
+            "--reason",
+            "Older apps still call the legacy API",
+            "--window-metric",
+            "activeUsers",
+            "--metric-max",
+            "100",
+        ],
+    ));
+    let check_metric = |target, count| {
+        goldfish(
+            root,
+            &[
+                "check",
+                "--target",
+                target,
+                "--metric",
+                &format!("legacy-mobile={count}"),
+            ],
+        )
+    };
+    let retire = [
+        "retire",
+        "legacy-mobile",
+        "--target",
+        "1.3",
+        "--evidence",
+        "https://example.com/approval",
+    ];
+    let original = fs::read_to_string(&config).unwrap();
+    assert!(!check_metric("1.2", "0").status.success());
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    fs::write(
+        root.join("fallback.py"),
+        "# goldfish:compat legacy-mobile\n",
+    )
+    .unwrap();
+    expect_success(check_metric("1.2", "0"));
+    expect_failure(goldfish(root, &retire), "no observation for this target");
+    expect_success(check_metric("1.3", "101"));
+    expect_failure(goldfish(root, &retire), "activeUsers: 101 (maximum 100)");
+    let status = || -> serde_json::Value {
+        serde_json::from_str(&expect_success(goldfish(
+            root,
+            &["status", "--target", "1.3", "--json"],
+        )))
+        .unwrap()
+    };
+    assert_eq!(status()["changes"][0]["state"], "required");
+    expect_success(check_metric("v1.3.8", "100"));
+    let recorded = fs::read_to_string(&config).unwrap();
+    expect_success(check_metric("1.3", "100"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), recorded);
+    let report = status();
+    assert_eq!(report["changes"][0]["state"], "review");
+    assert_eq!(report["changes"][0]["window_metric"]["observed"], 100);
+    assert_eq!(
+        report["verification"]["sources"].as_array().unwrap().len(),
+        2
+    );
+    let explanation: serde_json::Value = serde_json::from_str(&expect_success(goldfish(
+        root,
+        &["explain", "legacy-mobile", "--target", "1.3", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(explanation["window_required_for_retirement"], true);
+    let forecast = expect_success(goldfish(root, &["forecast", "--next", "1"]));
+    assert!(forecast.contains("Metric windows omitted from projections"));
+    expect_failure(
+        goldfish(root, &retire[..4]),
+        "requires a retirement_evidence HTTPS link",
+    );
+
+    commit(root);
+    fs::write(root.join("fallback.py"), "# legacy API removed\n").unwrap();
+    expect_success(goldfish(root, &retire));
+    expect_success(goldfish(
+        root,
+        &["check", "--target", "1.3", "--base", "HEAD"],
+    ));
+    expect_failure(
+        check_metric("1.3", "90"),
+        "cannot change observations after retirement",
+    );
+    let retired = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        retired.replace("\"1.3.0\" = 100", "\"1.3.0\" = 101"),
+    )
+    .unwrap();
+    expect_failure(
+        goldfish(root, &["check", "--target", "1.3"]),
+        "metric window has not cleared",
+    );
+    fs::write(&config, retired).unwrap();
+    expect_success(goldfish(root, &["release", "1.3"]));
+}
+
+#[test]
+fn a_metric_observation_does_not_force_publication_of_a_planned_release() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("fallback.py"), "# goldfish:compat old-client\n").unwrap();
+    write_policy(
+        root,
+        r#"["1.1", "1.2"]"#,
+        &format!("on_due = 'warn'\n{EXTERNAL_CHANGE}"),
+        "window_metric = { name = 'activeUsers', max = 0 }\n",
+    );
+    expect_success(goldfish(
+        root,
+        &["check", "--target", "1.3", "--metric", "old-client=0"],
+    ));
+    expect_success(goldfish(root, &["release", "1.4"]));
+    let status = expect_success(goldfish(
+        root,
+        &["explain", "old-client", "--target", "1.4"],
+    ));
+    assert!(status.contains("no observation for this target"));
+}
+
+#[test]
 fn add_appends_to_inline_change_arrays() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();

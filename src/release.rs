@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use goldfish::policy::{Policy, Release, ReleaseDate};
 use serde::Deserialize;
 use toml::Spanned;
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
 use crate::repository;
 
@@ -69,22 +69,22 @@ pub fn write_date(document: &mut DocumentMut, version: &Release, date: ReleaseDa
     if !document.contains_key("release_dates") {
         document.insert("release_dates", Item::Table(Table::new()));
     }
-    let dates = &mut document["release_dates"];
+    let dates = document["release_dates"]
+        .as_table_like_mut()
+        .expect("validated release_dates table");
+    write_release_value(dates, version, Value::from(date.to_string()));
+}
+
+pub fn write_release_value(table: &mut dyn TableLike, version: &Release, mut entry: Value) {
     // Keep an existing spelling such as "1.2" instead of adding a second key.
-    let key = dates
-        .as_table_like()
-        .and_then(|table| {
-            table
-                .iter()
-                .find(|(key, _)| key.parse::<Release>().as_ref().is_ok_and(|r| r == version))
-                .map(|(key, _)| key.to_owned())
-        })
-        .unwrap_or_else(|| version.to_string());
-    let mut entry = toml_edit::Value::from(date.to_string());
-    if let Some(previous) = dates.get(&key).and_then(toml_edit::Item::as_value) {
+    let key = table
+        .iter()
+        .find(|(key, _)| key.parse::<Release>().as_ref().is_ok_and(|r| r == version))
+        .map_or_else(|| version.to_string(), |(key, _)| key.to_owned());
+    if let Some(previous) = table.get(&key).and_then(Item::as_value) {
         *entry.decor_mut() = previous.decor().clone();
     }
-    dates[&key] = value(entry);
+    table.insert(&key, Item::Value(entry));
 }
 
 fn append(text: &mut String, releases: &Spanned<Vec<Spanned<String>>>, version: &Release) {

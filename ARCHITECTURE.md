@@ -26,6 +26,26 @@ Replace `[upgrade].window` with `window_days` to measure support in UTC calendar
 
 `forecast --days N [--as-of YYYY-MM-DD]` shows expirations with the current release history held fixed. `forecast --next N` projects release-count windows; add `--every-days N` to also project time windows using a cadence measured from the latest publication date.
 
+### Metric windows for external consumers
+
+Use a metric window when release count or age doesn't tell you how many consumers still need a fallback. For example, measure `activeUsers` for mobile app versions at or below `last_legacy_writer`, using a consistent activity period such as the trailing 30 days. Goldfish takes the resulting nonnegative count from your analytics workflow.
+
+```sh
+goldfish add legacy-mobile --kind external-consumer --introduced 1.2 \
+  --last-legacy-writer 1.1 --reason 'Older mobile apps still use the legacy API' \
+  --window-metric activeUsers --metric-max 100
+goldfish check --target 1.4 --metric legacy-mobile=83
+goldfish explain legacy-mobile --target 1.4
+```
+
+The change stores `window_metric = { name = "activeUsers", max = 100 }` in `goldfish.toml`. With `--metric ID=COUNT`, a successful `check` also saves `metric_observations = { "1.4.0" = 83 }`. Repeat `--metric` to supply counts for multiple changes. A check without `--metric` is read-only and uses any counts already recorded in the policy.
+
+A count at or below `max` clears the window. A missing observation or a count above `max` blocks retirement, even with sign-off. An above-threshold count can be saved while the fallback is still active. Goldfish uses only the observation for the exact target release; run `check --metric` with an updated count for that target before recording retirement if analytics changes. Keep the analytics query, activity period, and sample date in the sign-off evidence so reviewers can verify the count.
+
+If `[compat] on_due = "fail"`, a passing count makes an active fallback due and fails the check. For that workflow, record the observation in `goldfish.toml` alongside the removal, and validate the retirement with `check`.
+
+`status`, `explain`, and `issues` use the latest published release's observation when no target is supplied. `forecast` does not predict future metric values. Metric windows are per-change, replace any release or time window for that change, and do not affect persisted-data upgrade verification.
+
 ## Tracking and retiring code
 
 Each `[[change]]` records a unique ID, a kind, a reason, the release that introduced the fallback (`introduced`), and the last release that wrote the old format or used the old interface (`last_legacy_writer`). Put `goldfish:compat <id>` on its own comment line immediately above each branch or helper that implements the fallback. Supported comment prefixes are `#`, `//`, and `--`. Goldfish scans tracked files and new files Git doesn't ignore. It can check marked code against the policy; reviewers still need to spot unmarked fallbacks.
@@ -33,7 +53,7 @@ Each `[[change]]` records a unique ID, a kind, a reason, the release that introd
 After removing a fallback and its markers, run `goldfish retire <id> --target <version>` to update the existing declaration. Supply `--evidence <https-url>` for external-consumer sign-off if it is not already recorded. Run `goldfish check --target <version> --base <base-commit>` to check the removal and run any required verification.
 
 - **`persisted-data`:** The window no longer requires the fallback when none of the entry's upgrade sources are at or before `last_legacy_writer`. Remove the code and markers, keep the entry, and set `retired` to the target release. `check` runs verification on that checkout. Keep existing migrations, and consider whether backups or imports can bring back old data. Goldfish assumes in-place downgrades after eager migration aren't supported; restoring a pre-upgrade backup is a separate recovery path.
-- **`external-consumer`:** Retirement requires an HTTPS `retirement_evidence` link to maintainer sign-off. By default, sign-off permits retirement even if a supported source still needs the fallback. Set `require_external_consumer_window = true` in `[compat]` to require both sign-off and a clear window: no source in the entry's window may be at or before `last_legacy_writer` at the recorded retirement release. This also applies to hand-edited and previously recorded retirements. Reviewers assess the evidence; app upgrade tests are not required.
+- **`external-consumer`:** Retirement requires an HTTPS `retirement_evidence` link to maintainer sign-off. Metric windows always require a passing observation. For release and time windows, sign-off permits early retirement by default. Set `require_external_consumer_window = true` in `[compat]` to also require that no source in the entry's window is at or before `last_legacy_writer` at the recorded retirement release. These rules also apply to hand-edited and previously recorded retirements. Reviewers assess the evidence; app upgrade tests are not required.
 
 ### What `--base` protects
 

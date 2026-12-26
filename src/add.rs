@@ -1,7 +1,7 @@
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use goldfish::policy::{Change, ChangeKind, Policy, Release};
+use goldfish::policy::{Change, ChangeKind, MetricWindow, Policy, Release};
 use toml_edit::{Array, Document, DocumentMut, Item, Value};
 
 use crate::{marker, repository};
@@ -23,6 +23,12 @@ pub struct Add {
     /// Override the default window with a number of calendar days
     #[arg(long, conflicts_with = "window")]
     window_days: Option<u32>,
+    /// Name of the metric measuring the legacy consumer cohort
+    #[arg(long, requires = "metric_max", conflicts_with_all = ["window", "window_days"])]
+    window_metric: Option<String>,
+    /// Maximum metric value (inclusive) at which the window clears
+    #[arg(long, requires = "window_metric")]
+    metric_max: Option<u64>,
     /// Application migration ID for persisted data
     #[arg(long)]
     migration: Option<String>,
@@ -51,6 +57,11 @@ impl Add {
                 reason: self.reason,
                 window: self.window,
                 window_days: self.window_days,
+                window_metric: self
+                    .window_metric
+                    .zip(self.metric_max)
+                    .map(|(name, max)| MetricWindow { name, max }),
+                metric_observations: BTreeMap::new(),
                 migration: self.migration,
                 retired: None,
                 retirement_evidence: None,

@@ -23,6 +23,8 @@ struct Forecast {
     releases: Vec<Row>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     time_windows_omitted: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    metric_windows_omitted: bool,
 }
 
 /// Evaluate the next release before recording it in the simulated history.
@@ -57,18 +59,26 @@ fn project(mut policy: Policy, next: usize, every_days: Option<u32>) -> Result<F
         })
         .transpose()?;
     let time_windows_omitted = every_days.is_none() && policy.uses_time_windows();
+    let metric_windows_omitted = policy
+        .changes
+        .iter()
+        .any(|change| change.window_metric.is_some() && change.retired.is_none());
     let selected: Vec<_> = policy
         .changes
         .iter()
-        .map(|change| {
-            !time_windows_omitted || matches!(policy.window_for(change), Window::Releases(_))
+        .map(|change| match policy.window_for(change) {
+            Window::Releases(_) => true,
+            Window::Days(_) => !time_windows_omitted,
+            Window::Metric(_) => false,
         })
         .collect();
     let mut reported: Vec<bool> = policy
         .changes
         .iter()
         .zip(&selected)
-        .map(|(change, selected)| *selected && policy.due_for_review(change, &latest))
+        .map(|(change, selected)| {
+            (*selected || change.window_metric.is_some()) && policy.due_for_review(change, &latest)
+        })
         .collect();
     let already_due = ids(&policy, &reported);
     let mut releases = Vec::with_capacity(next);
@@ -112,6 +122,7 @@ fn project(mut policy: Policy, next: usize, every_days: Option<u32>) -> Result<F
         already_due,
         releases,
         time_windows_omitted,
+        metric_windows_omitted,
     })
 }
 
@@ -141,6 +152,9 @@ pub fn run(policy: Policy, next: usize, every_days: Option<u32>, json: bool) -> 
     );
     if forecast.time_windows_omitted {
         println!("Time windows omitted; use forecast --days or provide --every-days.");
+    }
+    if forecast.metric_windows_omitted {
+        println!("Metric windows omitted from projections; future observations are unknown.");
     }
     println!(
         "Already due for removal review at {}: {}",

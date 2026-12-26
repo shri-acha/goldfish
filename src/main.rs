@@ -6,6 +6,7 @@ mod forecast;
 #[cfg(feature = "github-issues")]
 mod github_issues;
 mod marker;
+mod metric;
 mod release;
 mod repository;
 mod retire;
@@ -19,7 +20,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use goldfish::policy::{ChangeKind, DuePolicy, Policy, Release, ReleaseDate, Window, WindowTiming};
+use goldfish::policy::{
+    ChangeKind, DuePolicy, MetricStatus, Policy, Release, ReleaseDate, Window, WindowTiming,
+};
 
 const STARTER: &str = r#"# Published releases, in order. Run goldfish release <version> after publication.
 releases = []
@@ -98,6 +101,9 @@ enum Action {
         /// Commit whose policy is the baseline for PR checks
         #[arg(long)]
         base: Option<String>,
+        /// Record an analytics count for the target after a successful check (repeatable)
+        #[arg(long, value_name = "ID=COUNT")]
+        metric: Vec<metric::Observation>,
     },
     /// Run trusted project upgrade commands against supported source releases
     Verify {
@@ -218,7 +224,18 @@ fn run(cli: Cli) -> Result<()> {
         );
         return Ok(());
     }
-    let mut policy = repository::load(&root)?;
+    let (mut policy, metric_edit) = match &cli.command {
+        Action::Check { target, metric, .. } if !metric.is_empty() => {
+            let text = std::fs::read_to_string(root.join(repository::CONFIG))
+                .context("read goldfish.toml")?;
+            let policy = Policy::parse(&text)?;
+            match metric::apply(&policy, &text, target, metric)? {
+                Some(updated) => (Policy::parse(&updated)?, Some((text, updated))),
+                None => (policy, None),
+            }
+        }
+        _ => (repository::load(&root)?, None),
+    };
     if let Action::Doctor { target, as_of } = cli.command {
         return doctor::run(&root, policy, target, as_of);
     }
@@ -299,6 +316,16 @@ fn run(cli: Cli) -> Result<()> {
                 verify::run(&root, &policy, target, &mut std::io::stdout())?;
             }
             enforce_due(&policy, target, date)?;
+            if let Some((original, updated)) = metric_edit {
+                repository::edit_policy(&root, |current| {
+                    ensure!(
+                        current == original,
+                        "goldfish.toml changed during the check; retry to record metrics"
+                    );
+                    Ok(Some(updated))
+                })?;
+                println!("Recorded metric counts for {target} in goldfish.toml");
+            }
             println!("Compatibility policy passed for {target}");
         }
         Action::Verify { .. } => {
@@ -394,6 +421,8 @@ struct StatusEntry<'a> {
     window: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     window_days: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_metric: Option<MetricStatus<'a>>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     timing: Option<WindowTiming>,
     requiring_sources: Vec<String>,
@@ -464,24 +493,33 @@ fn status(
         }
         let id = &change.id;
         let window = policy.window_for(change);
+        let metric = policy.metric_status(change, target);
         let requiring = policy
             .change_sources_on(change, target, date)
             .filter(|source| *source <= &change.last_legacy_writer)
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        let (state, action) = match &change.retired {
-            Some(retired) if retired < target => ("retired", format!("retired in {retired}")),
-            Some(retired) if retired == target && change.kind == ChangeKind::ExternalConsumer => (
-                "retirement-declared",
-                "retirement declared with external-consumer evidence".into(),
-            ),
-            Some(retired) if retired == target && verify => (
+        let (state, action) = match (&change.retired, metric) {
+            (Some(retired), _) if retired < target => ("retired", format!("retired in {retired}")),
+            (Some(retired), _)
+                if retired == target && change.kind == ChangeKind::ExternalConsumer =>
+            {
+                (
+                    "retirement-declared",
+                    "retirement declared with external-consumer evidence".into(),
+                )
+            }
+            (Some(retired), _) if retired == target && verify => (
                 "retirement-verified",
                 "retirement verified on supported fixtures".into(),
             ),
-            Some(retired) if retired == target => (
+            (Some(retired), _) if retired == target => (
                 "retirement-declared",
                 "retirement declared; missing verification in this run".into(),
+            ),
+            (_, Some(metric)) if !metric.is_clear() => (
+                "required",
+                format!("metric window has not cleared ({metric})"),
             ),
             _ if !requiring.is_empty() => {
                 ("required", format!("required for {}", requiring.join(", ")))
@@ -497,6 +535,7 @@ fn status(
                     match window {
                         Window::Releases(_) => "release",
                         Window::Days(_) => "time",
+                        Window::Metric(_) => "metric",
                     }
                 ),
             ),
@@ -516,6 +555,7 @@ fn status(
                 state,
                 window,
                 window_days,
+                window_metric: metric,
                 timing: window_days.map(|_| timing),
                 requiring_sources: requiring,
                 locations,
@@ -524,6 +564,9 @@ fn status(
             });
         } else {
             println!("{id}: {action}\n  Window: {window}\n  {}", change.reason);
+            if let Some(metric) = metric {
+                println!("  Metric observation: {metric}");
+            }
             print_window_timing(&timing);
             for location in locations {
                 println!("  {location}");

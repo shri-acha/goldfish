@@ -20,14 +20,18 @@ fn fields(
 ) -> Result<()> {
     let before = serde_json::to_value(old)?;
     let after = serde_json::to_value(new)?;
-    for (field, value) in before.as_object().context("expected policy fields")? {
+    let before = before.as_object().context("expected policy fields")?;
+    let after = after.as_object().context("expected policy fields")?;
+    for field in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+        let value = before.get(field).unwrap_or(&serde_json::Value::Null);
+        let updated = after.get(field).unwrap_or(&serde_json::Value::Null);
         if field == "retired"
             && value.is_null()
-            && let Some(release) = after[field].as_str()
+            && let Some(release) = updated.as_str()
         {
             lines.push(format!("Retired {name} in {release}"));
-        } else if value != &after[field] {
-            lines.push(format!("{name}.{field}: {value} -> {}", after[field]));
+        } else if value != updated {
+            lines.push(format!("{name}.{field}: {value} -> {updated}"));
         }
     }
     Ok(())
@@ -141,11 +145,12 @@ pub fn run(
             _ => unreachable!(),
         }
         let required = |p: &Policy, change: Option<&&Change>, t: &Release| {
-            sources(
-                change
-                    .filter(|c| p.still_required(c, t))
-                    .into_iter()
-                    .flat_map(|c| p.requiring_sources(c, t)),
+            let Some(change) = change.filter(|c| p.still_required(c, t)) else {
+                return "none".into();
+            };
+            p.metric_status(change, t).map_or_else(
+                || sources(p.requiring_sources(change, t)),
+                |metric| metric.to_string(),
             )
         };
         let before = required(&previous, old.get(id), old_target);

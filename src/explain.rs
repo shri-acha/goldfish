@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
-use goldfish::policy::{ChangeKind, Policy, Release, ReleaseDate, ReleaseUnit, WindowTiming};
+use goldfish::policy::{
+    ChangeKind, MetricStatus, Policy, Release, ReleaseDate, ReleaseUnit, WindowTiming,
+};
 use serde::Serialize;
 
 use crate::forecast::{MAX_RELEASES, project_next};
@@ -14,7 +16,7 @@ enum State {
 }
 
 #[derive(Serialize)]
-struct Explanation {
+struct Explanation<'a> {
     id: String,
     kind: ChangeKind,
     target: Release,
@@ -26,6 +28,8 @@ struct Explanation {
     window: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     window_days: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_metric: Option<MetricStatus<'a>>,
     #[serde(flatten)]
     timing: WindowTiming,
     release_unit: ReleaseUnit,
@@ -70,7 +74,7 @@ pub fn run(
         .is_some_and(|retired| retired <= target)
     {
         State::Retired
-    } else if !requiring_sources.is_empty() {
+    } else if !policy.window_cleared_on(change, target, date) {
         State::Required
     } else {
         State::Review
@@ -87,6 +91,7 @@ pub fn run(
         last_legacy_writer: change.last_legacy_writer.clone(),
         window,
         window_days,
+        window_metric: None,
         timing: policy.window_timing(change, target, date),
         release_unit: policy.upgrade.release_unit,
         allow_skipped_releases: policy.upgrade.allow_skipped_releases,
@@ -103,12 +108,14 @@ pub fn run(
         retirement_evidence: change.retirement_evidence.clone(),
         sign_off_required,
         window_required_for_retirement: !sign_off_required
-            || policy.compat.require_external_consumer_window,
+            || policy.compat.require_external_consumer_window
+            || change.window_metric.is_some(),
         verification_required: !sign_off_required,
     };
-    if window_days.is_none() && report.retired.is_none() && report.projected_review.is_none() {
+    if window.is_some() && report.retired.is_none() && report.projected_review.is_none() {
         report.projected_review = projected_review(&mut policy, index, target);
     }
+    report.window_metric = policy.metric_status(&policy.changes[index], target);
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -130,7 +137,7 @@ fn projected_review(policy: &mut Policy, index: usize, target: &Release) -> Opti
     None
 }
 
-fn print(report: &Explanation) {
+fn print(report: &Explanation<'_>) {
     let state = match report.state {
         State::NotIntroduced => "Not yet introduced",
         State::Required => "Still required",
@@ -150,6 +157,8 @@ fn print(report: &Explanation) {
         println!("  Support window:     {window} {unit} releases");
     } else if let Some(days) = report.window_days {
         println!("  Support window:     {days} days");
+    } else if let Some(metric) = report.window_metric {
+        println!("  Metric window:      {metric}");
     }
     if let Some(date) = report.timing.as_of {
         println!("  Evaluation date:    {date}");
@@ -158,24 +167,28 @@ fn print(report: &Explanation) {
     if !report.allow_skipped_releases {
         println!("  Skipped upgrades:   Disallowed; only one source is supported");
     }
-    println!(
-        "  Supported sources:  {}",
-        sources(&report.supported_sources)
-    );
-    println!(
-        "  Required by:        {}",
-        sources(&report.requiring_sources)
-    );
+    if report.window_metric.is_none() {
+        println!(
+            "  Supported sources:  {}",
+            sources(&report.supported_sources)
+        );
+        println!(
+            "  Required by:        {}",
+            sources(&report.requiring_sources)
+        );
+    }
     if let Some(retired) = &report.retired {
         println!("  Recorded retirement: {retired}");
     } else if let Some(review) = &report.projected_review {
         if !matches!(report.state, State::Review) {
             println!("  Projected review:   {review} (assuming sequential releases)");
         }
-    } else if report.window_days.is_none() {
+    } else if report.window.is_some() {
         println!(
             "  Projected review:   No match within {MAX_RELEASES} releases on the latest major line"
         );
+    } else if report.window_metric.is_some() {
+        println!("  Projected review:   Requires a metric observation at or below the maximum");
     }
     if report.sign_off_required {
         if let Some(evidence) = &report.retirement_evidence {
