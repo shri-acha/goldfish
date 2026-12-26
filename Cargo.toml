@@ -1,6 +1,6 @@
 [package]
 name = "goldfish"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 description = "A CLI for tracking temporary compatibility code and checking when your release policy lets you remove it."
 license = "MIT"
