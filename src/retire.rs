@@ -49,13 +49,26 @@ impl Retire {
                     .requiring_sources(change, &target)
                     .map(ToString::to_string)
                     .collect();
-                if sources.is_empty() {
+                let metric = policy.metric_status(change, &target);
+                if let Some(metric) = metric {
+                    println!("Metric observation: {metric}");
+                }
+                if policy.window_cleared_on(
+                    change,
+                    &target,
+                    policy.release_dates.get(&target).copied(),
+                ) {
                     println!("Support window has cleared.");
+                } else if metric.is_some() {
+                    println!("Metric window has not cleared.");
                 } else {
                     println!("Still required by: {}", sources.join(", "));
                 }
                 if change.kind == ChangeKind::ExternalConsumer {
-                    if !sources.is_empty() && !policy.compat.require_external_consumer_window {
+                    if metric.is_none()
+                        && !sources.is_empty()
+                        && !policy.compat.require_external_consumer_window
+                    {
                         println!("Sign-off permits early retirement under this policy.");
                     }
                     println!(

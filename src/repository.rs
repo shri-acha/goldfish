@@ -158,7 +158,9 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
         );
         if retirement {
             ensure!(
-                old.window == current.window && old.window_days == current.window_days,
+                old.window == current.window
+                    && old.window_days == current.window_days
+                    && old.window_metric == current.window_metric,
                 "{}: change its window separately from a compatibility retirement",
                 old.id
             );
@@ -180,6 +182,12 @@ pub fn compare_base(root: &Path, base: &str, policy: &Policy, target: &Release) 
             ensure!(
                 old.retirement_evidence == current.retirement_evidence,
                 "{}: recorded retirement evidence cannot be changed",
+                old.id
+            );
+            ensure!(
+                old.window_metric == current.window_metric
+                    && old.metric_observations == current.metric_observations,
+                "{}: recorded retirement metrics cannot be changed",
                 old.id
             );
             if let Some(release) = &old.retired

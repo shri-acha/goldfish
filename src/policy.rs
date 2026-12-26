@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, fmt, str::FromStr};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fmt,
+    str::FromStr,
+};
 
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
@@ -125,16 +129,18 @@ impl Serialize for ReleaseDate {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Window {
+pub enum Window<'a> {
     Releases(usize),
     Days(u32),
+    Metric(&'a MetricWindow),
 }
 
-impl Window {
+impl Window<'_> {
     pub fn fields(self) -> (Option<usize>, Option<u32>) {
         match self {
             Self::Releases(count) => (Some(count), None),
             Self::Days(days) => (None, Some(days)),
+            Self::Metric(_) => (None, None),
         }
     }
 
@@ -144,15 +150,56 @@ impl Window {
             // An undated target must never make a source expire. Commands and policy
             // validation require a date before making decisions about such a target.
             Self::Days(days) => age.is_none_or(|age| age <= i64::from(days)),
+            // Metric windows describe a legacy consumer cohort, not upgrade paths.
+            Self::Metric(_) => false,
         }
     }
 }
 
-impl fmt::Display for Window {
+impl fmt::Display for Window<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Releases(count) => write!(f, "{count}"),
             Self::Days(days) => write!(f, "{days} days"),
+            Self::Metric(metric) => write!(f, "{} <= {}", metric.name, metric.max),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MetricWindow {
+    pub name: String,
+    pub max: u64,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct MetricStatus<'a> {
+    #[serde(flatten)]
+    pub window: &'a MetricWindow,
+    pub observed: Option<u64>,
+}
+
+impl MetricStatus<'_> {
+    pub fn is_clear(self) -> bool {
+        self.observed.is_some_and(|count| count <= self.window.max)
+    }
+}
+
+impl fmt::Display for MetricStatus<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(count) = self.observed {
+            write!(
+                f,
+                "{}: {count} (maximum {})",
+                self.window.name, self.window.max
+            )
+        } else {
+            write!(
+                f,
+                "{}: no observation for this target (maximum {})",
+                self.window.name, self.window.max
+            )
         }
     }
 }
@@ -219,6 +266,13 @@ pub struct Change {
     pub reason: String,
     pub window: Option<usize>,
     pub window_days: Option<u32>,
+    pub window_metric: Option<MetricWindow>,
+    #[serde(
+        default,
+        deserialize_with = "release_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub metric_observations: BTreeMap<Release, u64>,
     pub migration: Option<String>,
     pub retirement_evidence: Option<String>,
     pub retired: Option<Release>,
@@ -264,7 +318,7 @@ pub struct GitHubIssues {
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub releases: Vec<Release>,
-    #[serde(default, deserialize_with = "release_dates")]
+    #[serde(default, deserialize_with = "release_map")]
     pub release_dates: BTreeMap<Release, ReleaseDate>,
     pub upgrade: UpgradePolicy,
     pub compat: CompatPolicy,
@@ -274,19 +328,25 @@ pub struct Policy {
     pub github_issues: Option<GitHubIssues>,
 }
 
-fn release_dates<'de, D: Deserializer<'de>>(
+fn release_map<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
     deserializer: D,
-) -> Result<BTreeMap<Release, ReleaseDate>, D::Error> {
-    let mut dates = BTreeMap::new();
-    for (version, date) in BTreeMap::<String, ReleaseDate>::deserialize(deserializer)? {
+) -> Result<BTreeMap<Release, V>, D::Error> {
+    let mut entries = BTreeMap::new();
+    for (version, value) in BTreeMap::<String, V>::deserialize(deserializer)? {
         let release: Release = version.parse().map_err(serde::de::Error::custom)?;
-        if dates.insert(release.clone(), date).is_some() {
-            return Err(serde::de::Error::custom(format!(
-                "duplicate date for release {release}"
-            )));
+        match entries.entry(release) {
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+            Entry::Occupied(entry) => {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate entry for release {}",
+                    entry.key()
+                )));
+            }
         }
     }
-    Ok(dates)
+    Ok(entries)
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -361,8 +421,16 @@ impl Policy {
             );
             ensure!(!change.reason.trim().is_empty(), "{id}: missing reason");
             ensure!(
-                change.window.is_none() || change.window_days.is_none(),
-                "{id}: set at most one of window or window_days"
+                [
+                    change.window.is_some(),
+                    change.window_days.is_some(),
+                    change.window_metric.is_some()
+                ]
+                .into_iter()
+                .filter(|set| *set)
+                .count()
+                    <= 1,
+                "{id}: set at most one of window, window_days, or window_metric"
             );
             ensure!(change.window != Some(0), "{id}: window must be positive");
             ensure!(
@@ -370,6 +438,29 @@ impl Policy {
                 "{id}: window_days must be positive"
             );
             self.validate_target(&change.introduced)?;
+            if let Some(metric) = &change.window_metric {
+                ensure!(
+                    change.kind == ChangeKind::ExternalConsumer,
+                    "{id}: window_metric is only supported for external-consumer changes"
+                );
+                ensure!(
+                    !metric.name.trim().is_empty(),
+                    "{id}: window_metric.name must not be empty"
+                );
+            } else {
+                ensure!(
+                    change.metric_observations.is_empty(),
+                    "{id}: metric_observations requires window_metric"
+                );
+            }
+            for release in change.metric_observations.keys() {
+                // A planned target with an observation may be skipped at publication.
+                self.validate_unit(release)?;
+                ensure!(
+                    release >= &change.introduced,
+                    "{id}: metric observation for {release} predates introduction"
+                );
+            }
             ensure!(
                 self.releases.contains(&change.last_legacy_writer),
                 "{id}: last_legacy_writer must be a published release"
@@ -387,7 +478,12 @@ impl Policy {
                     retired > &change.introduced,
                     "{id}: retired must follow introduced"
                 );
-                if change.kind == ChangeKind::PersistedData
+                if let Some(metric) = self.metric_status(change, retired) {
+                    ensure!(
+                        metric.is_clear(),
+                        "{id}: cannot retire in {retired}; metric window has not cleared ({metric})"
+                    );
+                } else if change.kind == ChangeKind::PersistedData
                     || self.compat.require_external_consumer_window
                 {
                     ensure!(
@@ -609,20 +705,47 @@ impl Policy {
         Ok(Some(date))
     }
 
-    fn default_window(&self) -> Window {
+    fn default_window(&self) -> Window<'static> {
         self.upgrade.window_days.map_or_else(
             || Window::Releases(self.upgrade.window.expect("validated upgrade window")),
             Window::Days,
         )
     }
 
-    pub fn window_for(&self, change: &Change) -> Window {
-        if let Some(days) = change.window_days {
+    pub fn window_for<'a>(&self, change: &'a Change) -> Window<'a> {
+        if let Some(metric) = &change.window_metric {
+            Window::Metric(metric)
+        } else if let Some(days) = change.window_days {
             Window::Days(days)
         } else if let Some(count) = change.window {
             Window::Releases(count)
         } else {
             self.default_window()
+        }
+    }
+
+    pub fn metric_status<'a>(
+        &self,
+        change: &'a Change,
+        target: &Release,
+    ) -> Option<MetricStatus<'a>> {
+        Some(MetricStatus {
+            window: change.window_metric.as_ref()?,
+            observed: change.metric_observations.get(target).copied(),
+        })
+    }
+
+    pub fn window_cleared_on(
+        &self,
+        change: &Change,
+        target: &Release,
+        date: Option<ReleaseDate>,
+    ) -> bool {
+        if let Some(metric) = self.metric_status(change, target) {
+            metric.is_clear()
+        } else {
+            self.change_sources_on(change, target, date)
+                .all(|source| source > &change.last_legacy_writer)
         }
     }
 
@@ -660,7 +783,7 @@ impl Policy {
     fn sources_in_window<'a>(
         &'a self,
         target: &'a Release,
-        window: Window,
+        window: Window<'a>,
     ) -> impl Iterator<Item = &'a Release> {
         self.sources_in_window_on(target, window, self.release_dates.get(target).copied())
     }
@@ -668,7 +791,7 @@ impl Policy {
     fn sources_in_window_on<'a>(
         &'a self,
         target: &'a Release,
-        window: Window,
+        window: Window<'a>,
         date: Option<ReleaseDate>,
     ) -> impl Iterator<Item = &'a Release> {
         self.source_candidates(target, date)
@@ -763,7 +886,7 @@ impl Policy {
 
     pub fn change_sources_on<'a>(
         &'a self,
-        change: &Change,
+        change: &'a Change,
         target: &'a Release,
         date: Option<ReleaseDate>,
     ) -> impl Iterator<Item = &'a Release> {
@@ -797,9 +920,7 @@ impl Policy {
     ) -> bool {
         &change.introduced <= target
             && change.retired.is_none()
-            && self
-                .change_sources_on(change, target, date)
-                .all(|source| source > &change.last_legacy_writer)
+            && self.window_cleared_on(change, target, date)
     }
 
     /// Unretired changes due for removal review at `target` on `date`, in declaration order.
@@ -857,7 +978,7 @@ impl Policy {
                 .retired
                 .as_ref()
                 .is_none_or(|retired| retired > target)
-            && self.requiring_sources(change, target).next().is_some()
+            && !self.window_cleared_on(change, target, self.release_dates.get(target).copied())
     }
 
     pub fn data_changes<'a>(&'a self, target: &'a Release) -> impl Iterator<Item = &'a Change> {
