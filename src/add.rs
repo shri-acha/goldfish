@@ -82,7 +82,10 @@ impl Add {
                 format!("Would append to the change array in goldfish.toml:\n{entry}")
             } else {
                 text.push_str("\n[[change]]\n");
-                text.push_str(&declaration);
+                // A metric table in an array-of-tables declaration belongs to the last change.
+                text.push_str(
+                    &declaration.replace("\n[window_metric]\n", "\n[change.window_metric]\n"),
+                );
                 format!("Would append to goldfish.toml:\n[[change]]\n{declaration}")
             };
             let policy = Policy::parse(&text).with_context(|| match change.kind {
