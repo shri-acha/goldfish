@@ -90,3 +90,17 @@ sed 's/if legacy():/if unknown():/' app.py >other.py
 mv other.py app.py
 git commit -qam 'Recipe no longer matches'
 if "$goldfish" removal-prs --target 1.4; then exit 1; fi
+
+# Mixed marker styles are skipped even when a recipe exists.
+"$goldfish" mark old-name --at app.py:2 --lines 2
+printf '# goldfish:compat old-name\nold()\n' >other.py
+git add app.py other.py && git commit -qm 'Mix marker styles'
+"$goldfish" removal-prs --target 1.4 | grep 'mixed plain and counted markers; skipping'
+
+# Counted markers use Goldfish directly and need no recipe.
+git rm .goldfish/piranha/old-name.toml other.py
+git commit -qm 'Use counted removal'
+"$goldfish" removal-prs --target 1.4 >"$tmp/counted-preview"
+grep '^-    if unknown():' "$tmp/counted-preview"
+grep '^+retired = "1.4.0"' "$tmp/counted-preview"
+test -z "$(git status --porcelain)"

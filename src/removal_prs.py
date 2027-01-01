@@ -54,11 +54,14 @@ def rewrite(path, rule, change_id, expected):
 def propose(root, work, binary, target, date_args, base, branch, candidate):
     change_id = candidate['id']
     config = work / '.goldfish' / 'piranha' / f'{change_id}.toml'
-    if not config.exists():
+    counted = candidate.get('counted_markers', 0)
+    if counted and counted != len(candidate['locations']):
+        print(f'{change_id}: mixed plain and counted markers; skipping')
+        return
+    if not counted and not config.exists():
         print(f'{change_id}: no removal recipe; skipping')
         return
     import tomlkit
-    rule = tomlkit.parse(config.read_text())
     policy_path = work / 'goldfish.toml'
     policy = tomlkit.parse(policy_path.read_text())
     change = next(entry for entry in policy['change'] if entry['id'] == change_id)
@@ -67,13 +70,18 @@ def propose(root, work, binary, target, date_args, base, branch, candidate):
         return
     if not candidate['locations']:
         raise ValueError(f'{change_id}: no marked source to rewrite')
-    files = {}
-    for location in candidate['locations']:
-        path = work / location.rsplit(':', 1)[0]
-        files[path] = files.get(path, 0) + 1
-    for path, count in files.items():
-        rewrite(path, rule, change_id, count)
-    subprocess.run([binary, 'retire', change_id, '--target', target, *date_args], cwd=work, stdout=subprocess.DEVNULL, check=True)
+    retire = [binary, 'retire', change_id, '--target', target, *date_args]
+    if counted:
+        retire.append('--remove')
+    else:
+        rule = tomlkit.parse(config.read_text())
+        files = {}
+        for location in candidate['locations']:
+            path = work / location.rsplit(':', 1)[0]
+            files[path] = files.get(path, 0) + 1
+        for path, count in files.items():
+            rewrite(path, rule, change_id, count)
+    subprocess.run(retire, cwd=work, stdout=subprocess.DEVNULL, check=True)
     run(work, 'git', 'add', '-u')
     # Only the staged proposal may be published, even if a fixture hook writes files.
     tree = run(work, 'git', 'write-tree')

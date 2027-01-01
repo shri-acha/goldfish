@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{BufRead, BufReader, Cursor, Read, Seek, Write},
+    num::NonZeroUsize,
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -15,8 +16,17 @@ pub type Markers = BTreeMap<String, Vec<Marker>>;
 
 pub struct Marker {
     pub location: String,
+    pub path: PathBuf,
+    pub line: usize,
+    pub block: Option<CountedBlock>,
     #[cfg(feature = "github-issues")]
     pub excerpt: String,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct CountedBlock {
+    pub lines: NonZeroUsize,
+    pub checksum: String,
 }
 
 fn git_path(bytes: &[u8]) -> Result<PathBuf> {
@@ -58,6 +68,48 @@ pub fn edit_policy(
     root: &Path,
     edit: impl FnOnce(String) -> Result<Option<String>>,
 ) -> Result<bool> {
+    edit_policy_and_sources(root, |text, _| edit(text))
+}
+
+pub struct SourceEdit {
+    pub path: PathBuf,
+    pub original: String,
+    pub updated: String,
+}
+
+impl SourceEdit {
+    fn stage(&self, root: &Path) -> Result<(tempfile::NamedTempFile, tempfile::NamedTempFile)> {
+        let metadata = source_metadata(root, &self.path)?.context("source file is missing")?;
+        let path = root.join(&self.path);
+        let parent = path
+            .parent()
+            .context("source file has no parent directory")?;
+        let stage = |text: &str| -> Result<_> {
+            let mut pending = tempfile::Builder::new()
+                .prefix(".goldfish-source-")
+                .tempfile_in(parent)?;
+            pending.write_all(text.as_bytes())?;
+            pending.as_file().set_permissions(metadata.permissions())?;
+            Ok(pending)
+        };
+        Ok((stage(&self.updated)?, stage(&self.original)?))
+    }
+
+    fn check(&self, root: &Path, expected: &str) -> Result<()> {
+        ensure!(
+            source_metadata(root, &self.path)?.is_some()
+                && fs::read_to_string(root.join(&self.path))? == expected,
+            "{} changed during the edit",
+            self.path.display()
+        );
+        Ok(())
+    }
+}
+
+pub fn edit_policy_and_sources(
+    root: &Path,
+    edit: impl FnOnce(String, &mut Vec<SourceEdit>) -> Result<Option<String>>,
+) -> Result<bool> {
     let path = root.join(CONFIG);
     // The fixed-name temp file serializes edits and is renamed on success.
     let mut pending = tempfile::Builder::new()
@@ -67,13 +119,68 @@ pub fn edit_policy(
         .context("create goldfish.toml.lock (another policy edit may be in progress)")?;
     let metadata = fs::symlink_metadata(&path).context("read goldfish.toml metadata")?;
     ensure!(metadata.is_file(), "goldfish.toml must be a regular file");
-    let Some(text) = edit(fs::read_to_string(&path)?)? else {
+    let original = fs::read_to_string(&path)?;
+    let mut sources = Vec::new();
+    let updated = edit(original.clone(), &mut sources)?;
+    if updated.is_none() && sources.is_empty() {
         return Ok(false);
-    };
-    pending.write_all(text.as_bytes())?;
-    pending.as_file().set_permissions(metadata.permissions())?;
-    pending.persist(path)?;
-    Ok(true)
+    }
+    if let Some(text) = &updated {
+        pending.write_all(text.as_bytes())?;
+        pending.as_file().set_permissions(metadata.permissions())?;
+    }
+    let staged = sources
+        .iter()
+        .map(|source| {
+            source
+                .stage(root)
+                .with_context(|| format!("stage {}", source.path.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut applied = Vec::new();
+    let result = (|| -> Result<()> {
+        for (source, (replacement, backup)) in sources.iter().zip(staged) {
+            source.check(root, &source.original)?;
+            replacement
+                .persist(root.join(&source.path))
+                .with_context(|| format!("replace {}", source.path.display()))?;
+            applied.push((source, backup));
+        }
+        ensure!(
+            fs::symlink_metadata(&path)?.is_file() && fs::read_to_string(&path)? == original,
+            "goldfish.toml changed during the edit"
+        );
+        if updated.is_some() {
+            pending.persist(path)?;
+        }
+        Ok(())
+    })();
+    if let Err(mut error) = result {
+        // Keep the original contents available if a concurrent edit prevents rollback.
+        for (source, backup) in applied.into_iter().rev() {
+            let (backup, restore_error) = match source.check(root, &source.updated) {
+                Ok(()) => match backup.persist(root.join(&source.path)) {
+                    Ok(_) => continue,
+                    Err(failed) => (failed.file, failed.error.into()),
+                },
+                Err(failed) => (backup, failed),
+            };
+            error = if let Ok((_, original_path)) = backup.keep() {
+                error.context(format!(
+                    "could not restore {}: {restore_error:#}; original saved at {}",
+                    source.path.display(),
+                    original_path.display()
+                ))
+            } else {
+                error.context(format!(
+                    "could not restore {}: {restore_error:#}",
+                    source.path.display()
+                ))
+            };
+        }
+        return Err(error);
+    }
+    Ok(updated.is_some())
 }
 
 pub fn base_commit(root: &Path, base: &str) -> Result<String> {
@@ -261,6 +368,34 @@ pub fn marker_suffix(line: &str) -> Option<&str> {
     comment.trim_start().strip_prefix("goldfish:compat")
 }
 
+pub fn parse_marker(suffix: &str) -> Option<(&str, Option<CountedBlock>)> {
+    if !suffix.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut fields = suffix.split_whitespace();
+    let id = fields.next().filter(|id| valid_id(id))?;
+    let Some(count) = fields.next() else {
+        return Some((id, None));
+    };
+    let lines = count.strip_prefix("lines=")?.parse().ok()?;
+    let checksum = fields.next()?.strip_prefix("sha256=")?;
+    if fields.next().is_some()
+        || checksum.len() != 64
+        || !checksum
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    Some((
+        id,
+        Some(CountedBlock {
+            lines,
+            checksum: checksum.into(),
+        }),
+    ))
+}
+
 pub fn scan(root: &Path) -> Result<Markers> {
     let paths = source_paths(root, &[])?;
     let mut markers = Markers::new();
@@ -365,25 +500,27 @@ fn scan_file(
         let Some(suffix) = marker_suffix(&line) else {
             continue;
         };
-        let id = suffix.trim();
         let location = format!("{}:{}", relative.display(), index + 1);
-        if !suffix.starts_with(char::is_whitespace) || !valid_id(id) {
+        let Some((id, block)) = parse_marker(suffix) else {
             malformed.get_or_insert(location);
             continue;
-        }
+        };
         #[cfg(feature = "github-issues")]
         excerpts.push_back((found.len(), index));
         found.push((
             id.to_owned(),
             Marker {
                 location,
+                path: relative.to_owned(),
+                line: index + 1,
+                block,
                 #[cfg(feature = "github-issues")]
                 excerpt: line,
             },
         ));
     }
     if let Some(location) = malformed {
-        bail!("{location}: expected goldfish:compat <change-id>");
+        bail!("{location}: expected goldfish:compat <change-id> [lines=N sha256=<checksum>]");
     }
     Ok(Some(found))
 }

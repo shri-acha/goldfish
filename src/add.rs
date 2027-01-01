@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{num::NonZeroUsize, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use goldfish::policy::{Change, ChangeKind, Policy, Release};
@@ -29,6 +29,9 @@ pub struct Add {
     /// Insert the marker above PATH:LINE (repository-relative path, 1-based line)
     #[arg(long, value_name = "PATH:LINE")]
     at: Option<String>,
+    /// Record the number of source lines to remove below the marker
+    #[arg(long, requires = "at")]
+    lines: Option<NonZeroUsize>,
     /// Override the source comment prefix (#, //, or --)
     #[arg(long, requires = "at", value_parser = ["#", "//", "--"], allow_hyphen_values = true)]
     comment_prefix: Option<String>,
@@ -39,8 +42,7 @@ pub struct Add {
 
 impl Add {
     pub fn run(self, root: &Path) -> Result<()> {
-        let mut placement = None;
-        repository::edit_policy(root, |mut text| {
+        repository::edit_policy_and_sources(root, |mut text, edits| {
             // Verification hooks may already refer to the change being added.
             let policy: Policy = toml::from_str(&text).context("invalid Goldfish policy")?;
             let change = Change {
@@ -86,25 +88,26 @@ impl Add {
                 "introduction predates the latest published release"
             );
             if let Some(at) = self.at.as_deref() {
-                let marker =
-                    marker::Placement::plan(root, at, self.comment_prefix.as_deref(), &change.id)?;
+                let marker = marker::Placement::plan(
+                    root,
+                    at,
+                    self.comment_prefix.as_deref(),
+                    &change.id,
+                    self.lines,
+                )?;
                 if self.dry_run {
                     println!("{preview}");
                     marker.preview();
                     return Ok(None);
                 }
-                placement = Some((at, marker.stage(root)?));
+                edits.extend(marker.into_edit());
             }
             Ok(Some(text))
         })?;
         if self.dry_run {
             return Ok(());
         }
-        if let Some((at, placement)) = placement {
-            placement.apply(root).with_context(|| format!(
-                "registered {} in goldfish.toml, but could not place the marker; add goldfish:compat {} in a comment above the fallback at {}",
-                self.id, self.id, at
-            ))?;
+        if let Some(at) = self.at {
             println!("Registered {} and marked the fallback at {}", self.id, at);
             return Ok(());
         }
