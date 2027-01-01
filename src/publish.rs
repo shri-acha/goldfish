@@ -148,19 +148,7 @@ impl Publish {
         }
         let commit = repository::base_commit(root, "HEAD")?;
         if publish.require_clean_tree {
-            ensure!(
-                repository::git(
-                    root,
-                    &[
-                        "status",
-                        "--porcelain",
-                        "--untracked-files=normal",
-                        "--ignore-submodules=none"
-                    ]
-                )?
-                .is_empty(),
-                "publishing requires a clean Git working tree"
-            );
+            require_clean_tree(root)?;
         }
         if publish.require_check {
             // Use the same date-adjusted policy as the standalone check command.
@@ -204,9 +192,18 @@ impl Publish {
             }
             Ok(())
         };
-        for (stage, commands) in publish_stages {
-            run_stage(stage, commands)?;
+        run_stage(build.0, build.1)?;
+        if publish.require_clean_tree {
+            require_clean_tree(root).context("working tree changed before deployment")?;
+            ensure!(
+                repository::base_commit(root, "HEAD")? == commit,
+                "HEAD changed before deployment; expected {commit}"
+            );
         }
+        run_stage(deploy.0, deploy.1)?;
+        run_stage(healthcheck.0, healthcheck.1).with_context(|| {
+            format!("{version} was deployed to {name}, but the health check failed; release history was not changed")
+        })?;
         if !finalize.1.is_empty() {
             if !self.yes {
                 ensure!(
@@ -235,6 +232,23 @@ impl Publish {
         println!("Published {version} to {name}");
         Ok(())
     }
+}
+
+fn require_clean_tree(root: &Path) -> Result<()> {
+    let status = repository::git(
+        root,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    ensure!(
+        status.is_empty(),
+        "publishing requires a clean Git working tree"
+    );
+    Ok(())
 }
 
 fn parse_tag(tag: &str) -> Result<String> {

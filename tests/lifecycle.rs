@@ -192,6 +192,43 @@ fn publish_previews_and_runs_one_destination_then_records_the_release_line() {
 }
 
 #[test]
+fn publish_rechecks_the_working_tree_and_head_before_deploying() {
+    for (build, message) in [
+        (
+            "echo changed > source",
+            "working tree changed before deployment",
+        ),
+        (
+            "git -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit --allow-empty -qm moved",
+            "HEAD changed before deployment",
+        ),
+    ] {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-q"]);
+        fs::write(root.join("source"), "original").unwrap();
+        let config = format!(
+            r#"
+[publish.prod]
+build = ['{build}']
+deploy = ['touch deployed']
+record_release = true
+"#
+        );
+        write_policy(root, "[]", &config, "");
+        commit(root);
+        let path = root.join("goldfish.toml");
+        let before = fs::read_to_string(&path).unwrap();
+        expect_failure(
+            goldfish(root, &["publish", "1.2", "--to", "prod", "--yes"]),
+            message,
+        );
+        assert!(!root.join("deployed").exists());
+        assert_eq!(fs::read_to_string(path).unwrap(), before);
+    }
+}
+
+#[test]
 fn publish_stops_on_preflight_and_health_failures_and_reports_post_publish_failure() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
@@ -206,17 +243,20 @@ fn publish_stops_on_preflight_and_health_failures_and_reports_post_publish_failu
     assert!(!root.join("steps").exists());
 
     let bad_health = PUBLISH.replace("echo healthcheck >> steps", "exit 42");
+    fs::write(root.join(".gitignore"), "/steps\n").unwrap();
     write_policy(root, r#"["1.1"]"#, &bad_health, EXTERNAL_CHANGE);
     commit(root);
     let before = fs::read_to_string(&path).unwrap();
-    expect_failure(goldfish(root, args), "healthcheck command 1 failed");
+    expect_failure(
+        goldfish(root, args),
+        "1.2 was deployed to production, but the health check failed",
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), before);
     assert_eq!(
         fs::read_to_string(root.join("steps")).unwrap(),
         "1.2 1.2.0 1.1.0\ndeploy\n"
     );
 
-    fs::write(root.join(".gitignore"), "/steps\n").unwrap();
     write_policy(root, r#"["1.1"]"#, PUBLISH, EXTERNAL_CHANGE);
     commit(root);
     expect_failure(

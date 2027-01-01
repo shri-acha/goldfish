@@ -222,11 +222,16 @@ Use `--yes` in CI. The runner needs access to the destination and the tools name
 
 ### Ship an existing Docker image over SSH
 
-Omit `build` when the image already exists locally. This example assumes `production` is an SSH alias, `/opt/myapp` exists on the VPS, and `./deploy` is your own deployment script:
+Omit `build` when the image already exists locally. Goldfish checks the checkout; `--tag` alone says nothing about which commit produced the image. Have your trusted build set `--label "org.opencontainers.image.revision=$(git rev-parse HEAD)"` and keep tags immutable during transfer. The example checks that label before upload. It assumes `production` is an SSH alias, `/opt/myapp` exists on the VPS, and `./deploy` is your own deployment script:
 
 ```toml
 [publish.vps]
 deploy = ['''
+  revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "myapp:$GOLDFISH_TAG")
+  if [ "$revision" != "$GOLDFISH_COMMIT" ]; then
+    echo "Image revision does not match $GOLDFISH_COMMIT" >&2
+    exit 1
+  fi
   bash -o pipefail -c 'docker save "myapp:$GOLDFISH_TAG" | gzip | ssh production "cd /opt/myapp && docker load"'
   ssh production "cd /opt/myapp && ./deploy up '$GOLDFISH_TAG'"
 ''']
@@ -240,6 +245,16 @@ goldfish publish 1.4.3 --to vps --tag 2026.12.31-1
 ```
 
 The compressed image streams directly to `docker load`, which preserves its local name and tag. There is no registry or archive to clean up. Review the status and health check before confirming finalization. Declining leaves the deployment unfinalized and the release history untouched.
+
+**Rollback:** `publish` rejects older compatibility lines even for staging and `--dry-run`. To restore a known-good image retained on the VPS, first verify it can read the current data and schema. Then use your deployment script directly, without checking out old policy files:
+
+```sh
+ssh production 'cd /opt/myapp && ./deploy up 2026.12.30-1 && ./deploy status && curl -fsS http://localhost:8080/health'
+# Only after verifying the restored version:
+ssh production 'cd /opt/myapp && ./deploy finish'
+```
+
+Keep the shipped release in history. See [CI persistence and recovery](ARCHITECTURE.md#ci-persistence-and-recovery) for saving the record and retrying a failed notification.
 
 ## Develop Goldfish
 
