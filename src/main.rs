@@ -46,7 +46,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Preview verified Piranha removal patches, or open draft PRs on origin
+    /// Preview verified removal patches, or open draft PRs on origin
     RemovalPrs {
         #[arg(long)]
         target: Release,
@@ -62,7 +62,9 @@ enum Action {
     Init,
     /// Register a compatibility change and print its source marker
     Add(add::Add),
-    /// Record the retirement of a compatibility change after removing its fallback
+    /// Add or refresh a counted marker for a registered compatibility change
+    Mark(marker::Mark),
+    /// Remove a marked fallback or record a manual retirement
     Retire(retire::Retire),
     /// Compare a commit's compatibility policy and markers with the working tree
     Diff {
@@ -186,6 +188,9 @@ fn run(cli: Cli) -> Result<()> {
     if let Action::Add(args) = cli.command {
         return args.run(&root);
     }
+    if let Action::Mark(args) = cli.command {
+        return args.run(&root);
+    }
     if let Action::Retire(args) = cli.command {
         return args.run(&root);
     }
@@ -212,7 +217,7 @@ fn run(cli: Cli) -> Result<()> {
         ensure!(
             engine
                 .status()
-                .context("run the Piranha removal engine with python3")?
+                .context("run the removal PR worker with python3")?
                 .success(),
             "removal PR generation failed"
         );
@@ -257,6 +262,7 @@ fn run(cli: Cli) -> Result<()> {
         Action::Init
         | Action::Doctor { .. }
         | Action::Add(_)
+        | Action::Mark(_)
         | Action::Retire(_)
         | Action::Release { .. }
         | Action::RemovalPrs { .. }
@@ -319,6 +325,7 @@ fn run(cli: Cli) -> Result<()> {
         Action::Init
         | Action::Doctor { .. }
         | Action::Add(_)
+        | Action::Mark(_)
         | Action::Retire(_)
         | Action::Release { .. }
         | Action::RemovalPrs { .. }
@@ -398,6 +405,8 @@ struct StatusEntry<'a> {
     timing: Option<WindowTiming>,
     requiring_sources: Vec<String>,
     locations: Vec<&'a String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    counted_markers: Option<usize>,
     action: String,
     reason: &'a str,
 }
@@ -510,6 +519,15 @@ fn status(
         let timing = policy.window_timing(change, target, date);
         if json {
             let (window, window_days) = window.fields();
+            let counted_markers = markers
+                .get(id)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|marker| marker.block.is_some())
+                        .count()
+                })
+                .filter(|&count| count > 0);
             entries.push(StatusEntry {
                 id,
                 kind: change.kind,
@@ -519,6 +537,7 @@ fn status(
                 timing: window_days.map(|_| timing),
                 requiring_sources: requiring,
                 locations,
+                counted_markers,
                 action,
                 reason: &change.reason,
             });

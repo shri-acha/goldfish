@@ -28,6 +28,8 @@ Use a standalone comment immediately above each temporary branch or helper carry
 
 For example, put `# goldfish:compat workflow-step-format` immediately above the Python branch that handles a retired workflow step. Languages with `//` comments use `// goldfish:compat workflow-step-format`; SQL-style comments use `-- goldfish:compat workflow-step-format`. If the source language has no supported comment form, flag that limitation instead of inserting invalid syntax.
 
+For a self-contained fallback that can be deleted as-is, add `--at PATH:LINE --lines N` when registering. Use `goldfish mark <id> --at PATH:LINE --lines N` to opt in an existing block or refresh its checksum after reviewing a change. If every marker for the change is counted, use `goldfish retire <id> --target <release> --remove --dry-run` to preview the exact deletions and then omit `--dry-run` to apply them. Obtain sign-off and run post-retirement checks as for manual removal.
+
 ## Review and retire fallbacks
 
 After a release ships, add it to `releases` and run `goldfish status --target <release> --review-only`. Add `--json` for CI, or omit `--review-only` to see which releases still require each fallback. With a two-release minor window, a fallback that last supported `1.1` enters review at `1.4`; with a three-release override it enters at `1.5`, assuming consecutive releases and skipped upgrades are allowed. Each change enters review independently.

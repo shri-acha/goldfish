@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use goldfish::policy::{ChangeKind, Policy, Release, ReleaseDate};
 use toml_edit::{DocumentMut, Item, value};
 
-use crate::{release, repository};
+use crate::{marker, release, repository};
 
 #[derive(clap::Args)]
 pub struct Retire {
@@ -19,7 +19,10 @@ pub struct Retire {
     /// HTTPS sign-off link for an external consumer, if not already recorded
     #[arg(long)]
     evidence: Option<String>,
-    /// Assess retirement and preview the edit without writing the policy
+    /// Delete checksum-verified blocks and their markers before recording retirement
+    #[arg(long)]
+    remove: bool,
+    /// Assess retirement and preview edits without writing any files
     #[arg(long)]
     dry_run: bool,
 }
@@ -29,7 +32,9 @@ impl Retire {
         let id = &self.id;
         let evidence = &self.evidence;
         let mut target = self.target;
-        let mut assess = |text: String| -> Result<Option<String>> {
+        let mut assess = |text: String,
+                          edits: &mut Vec<repository::SourceEdit>|
+         -> Result<Option<String>> {
             let mut policy = Policy::parse(&text)?;
             target = policy.release_line(&target);
             policy.validate_current_target(&target)?;
@@ -132,20 +137,26 @@ impl Retire {
                 );
             }
             validation?;
-            repository::check_retired_marker(id, &repository::scan(root)?)?;
+            let markers = repository::scan(root)?;
+            if self.remove {
+                let blocks = markers.get(id).with_context(|| format!("{id}: no counted markers found; omit --remove if the fallback was removed manually"))?;
+                *edits = marker::plan_removal(root, id, blocks, self.dry_run)?;
+            } else {
+                repository::check_retired_marker(id, &markers)?;
+            }
             Ok(Some(updated))
         };
         if self.dry_run {
             let text = std::fs::read_to_string(root.join(repository::CONFIG))
                 .context("read goldfish.toml")?;
-            if assess(text)?.is_some() {
+            if assess(text, &mut Vec::new())?.is_some() {
                 println!("Ready to record retirement. No files changed.");
             } else {
                 println!("{id} already retired in {target}. No files changed.");
             }
             return Ok(());
         }
-        let updated = repository::edit_policy(root, assess)?;
+        let updated = repository::edit_policy_and_sources(root, assess)?;
         if updated {
             println!("Recorded retirement of {id} in {target} in goldfish.toml");
         } else {

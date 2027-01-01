@@ -102,9 +102,9 @@ The route assertion and snapshot run from the current repository root. Make the 
 
 ### Automatic removal PRs
 
-`goldfish removal-prs --target 1.4` prints a verified patch per eligible change from committed `HEAD`. It uses [Uber's Polyglot Piranha](https://github.com/uber/piranha) Python library internally. The Nix package and dev shell supply Python 3.12, `polyglot-piranha`, and `tomlkit`. When using the standalone release binary for this command, run it in the dev shell or provide those Python dependencies on `PATH`.
+`goldfish removal-prs --target 1.4` prints a verified patch per eligible change from committed `HEAD`. When every marker for a change is [counted](README.md#remove-a-counted-fallback), Goldfish checks the stored checksums and deletes the marked lines directly. No rewrite recipe is needed. The Nix package and dev shell supply Python 3.12 and `tomlkit` for this command, and [Uber's Polyglot Piranha](https://github.com/uber/piranha) for recipe-based edits. When using the standalone release binary, make those dependencies available to `python3`.
 
-Opt a change in by committing `.goldfish/piranha/<change-id>.toml`. For example, to delete a marked Python branch that returns `older()` when `legacy()` is true:
+For a change with plain markers, opt in by committing `.goldfish/piranha/<change-id>.toml`. For example, to delete a marked Python branch that returns `older()` when `legacy()` is true:
 
 ```toml
 language = "python"
@@ -113,7 +113,7 @@ replace_node = "*"
 replace = ""
 ```
 
-Write one seed rewrite per change. Every marker for that ID must have one matching rewrite starting on the following line, and the rule must not match unmarked sites in those files. Goldfish removes the marker, sets `retired`, and runs `check --base` in a disposable clone with the release tags. Missing recipes are skipped. For external consumers, record the maintainer's HTTPS `retirement_evidence` in the declaration before running; the bot never supplies sign-off. Reviewers should inspect the patch and run the project's normal tests.
+Write one seed rewrite per change. Every marker for that ID must have one matching rewrite starting on the following line, and the rule must not match unmarked sites in those files. Use the same marker style at every site for an automated removal. Changes with plain markers and no recipe are skipped. For either removal method, Goldfish removes the markers, sets `retired`, and runs `check --base` in a disposable clone with the release tags. For external consumers, record the maintainer's HTTPS `retirement_evidence` in the declaration before running; the bot never supplies sign-off. Reviewers should inspect the patch and run the project's normal tests.
 
 To automate publication, run this in the consuming repository's trusted release job after fetching all history and tags and checking out the current tip of its target branch:
 

@@ -114,6 +114,25 @@ goldfish retire old-name-field --target 1.4 --dry-run \
 
 The preview shows the support window, evidence or verification requirements, proposed edits and remaining marker locations. It leaves files untouched and exits unsuccessfully when blocked. Run `check` after recording the retirement to perform any required verification.
 
+### Remove a counted fallback
+
+For a self-contained block that can be deleted as-is, pass `--lines N` with `goldfish add --at PATH:LINE`. Count source lines from `LINE`, including any blank lines inside the block. Goldfish writes `goldfish:compat <id> lines=N sha256=<checksum>` in the comment above it.
+
+To opt an existing marker in, or to refresh the count and checksum after reviewing a source edit, use `goldfish mark`. `--at` can point to the existing marker or the first line below it:
+
+```sh
+goldfish mark old-name-field --at app.py:1 --lines 2
+```
+
+Preview the removal when the fallback is ready to retire. For external consumers, pass your sign-off link if it isn't already recorded:
+
+```sh
+goldfish retire old-name-field --target 1.4 --remove --dry-run \
+  --evidence https://example.com/approval
+```
+
+Drop `--dry-run` to delete the marker and those lines and record the retirement. Every marker for that ID must be counted. If the block or the line immediately after it has changed, Goldfish refuses the removal so you can review and refresh the marker. Plain markers still use manual retirement. Run `goldfish check --target 1.4` afterward as usual.
+
 ### Explain a single fallback
 
 Before `1.3` ships, run `goldfish explain old-name-field --target 1.3`. It shows the recorded reason, the effective support window, and which published releases still require the fallback. In this example `1.1.0` still needs it, and Goldfish projects review at `1.4.0`. External consumers need maintainer sign-off; persisted data needs upgrade verification.

@@ -1238,6 +1238,90 @@ fn add_can_place_a_marker_at_a_source_location() {
 }
 
 #[test]
+fn counted_retirement_validates_all_blocks_before_removing_any() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write_policy(root, r#"["1.1"]"#, "", "");
+    let first = root.join("a.py");
+    let second = root.join("z.py");
+    let config = root.join("goldfish.toml");
+    fs::write(
+        &first,
+        "start()\r\nold()\r\n\r\nfinish()\r\nold_again()\r\n",
+    )
+    .unwrap();
+    fs::write(&second, "start()\nold()\nfinish()").unwrap();
+    let add = [
+        "add",
+        "old-client",
+        "--kind",
+        "external-consumer",
+        "--introduced",
+        "1.2",
+        "--last-legacy-writer",
+        "1.1",
+        "--reason",
+        "Old client",
+        "--at",
+        "a.py:2",
+        "--lines",
+    ];
+    expect_failure(
+        goldfish(root, &[add.as_slice(), &["9"]].concat()),
+        "beyond the end",
+    );
+    expect_success(goldfish(root, &[add.as_slice(), &["2"]].concat()));
+    let mark = |at, count| goldfish(root, &["mark", "old-client", "--at", at, "--lines", count]);
+    expect_success(mark("a.py:6", "1"));
+    expect_failure(mark("a.py:2", "4"), "contains another Goldfish marker");
+    fs::write(
+        &second,
+        "start()\n# goldfish:compat old-client\nold()\nfinish()",
+    )
+    .unwrap();
+    expect_success(goldfish(root, &["check", "--target", "1.2"]));
+    let first_marked = fs::read_to_string(&first).unwrap();
+    assert!(first_marked.contains("# goldfish:compat old-client lines=2 sha256="));
+    let policy = fs::read_to_string(&config).unwrap();
+    let mut retire = vec!["retire", "old-client", "--target", "1.3", "--remove"];
+    expect_failure(goldfish(root, &retire), "retirement_evidence");
+    retire.extend(["--evidence", "https://example.com/approval"]);
+    expect_failure(goldfish(root, &retire), "plain marker");
+    expect_success(mark("z.py:3", "1"));
+    let second_marked = fs::read_to_string(&second).unwrap();
+    let drifted = second_marked.replace("old()\n", "old()\nmore_old()\n");
+    fs::write(&second, &drifted).unwrap();
+    expect_failure(goldfish(root, &retire), "checksum mismatch");
+    assert_eq!(fs::read_to_string(&first).unwrap(), first_marked);
+    assert_eq!(fs::read_to_string(&second).unwrap(), drifted);
+    assert_eq!(fs::read_to_string(&config).unwrap(), policy);
+    expect_success(mark("z.py:2", "2"));
+    let refreshed = fs::read_to_string(&second).unwrap();
+    let preview = expect_success(goldfish(
+        root,
+        &[retire.as_slice(), &["--dry-run"]].concat(),
+    ));
+    assert!(preview.contains("Would delete at a.py:2:"));
+    assert!(preview.contains("-more_old()"));
+    assert_eq!(fs::read_to_string(&first).unwrap(), first_marked);
+    assert_eq!(fs::read_to_string(&second).unwrap(), refreshed);
+    assert_eq!(fs::read_to_string(&config).unwrap(), policy);
+    commit(root);
+    expect_success(goldfish(root, &retire));
+    assert_eq!(
+        fs::read_to_string(&first).unwrap(),
+        "start()\r\nfinish()\r\n"
+    );
+    assert_eq!(fs::read_to_string(&second).unwrap(), "start()\nfinish()");
+    assert!(expect_success(goldfish(root, &retire)).contains("already recorded"));
+    expect_success(goldfish(
+        root,
+        &["check", "--target", "1.3", "--base", "HEAD"],
+    ));
+}
+
+#[test]
 fn init_does_not_overwrite_existing_policy() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
