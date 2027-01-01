@@ -120,7 +120,9 @@ Use the optional `finalize` stage for commands that commit a deployment after ve
 
 A failed command stops the pipeline. A failed deployment or health check skips release recording, though earlier remote changes may already have taken effect. If recording fails after successful deployment, Goldfish reports that separately so you can review the policy and record the release without deploying again. Publish from a trusted checkout: the commands have the same access as the local process, including inherited CI credentials. Goldfish does not retry or roll back remote operations. If multiple CI jobs can deploy to the same destination, serialize them in CI.
 
-With `require_clean_tree` enabled, Goldfish checks the tree again immediately before deployment and requires `HEAD` to match the preflight commit. Keep generated build outputs in ignored paths. These checks do not establish the provenance of a prebuilt artifact; see the [image revision check and rollback example](README.md#ship-an-existing-docker-image-over-ssh).
+With `require_clean_tree` enabled, Goldfish checks the tree again immediately before deployment and requires `HEAD` to match the preflight commit. Keep generated build outputs in ignored paths. The [Docker quickstart](README.md#publish-a-build) builds from that checkout. If you publish a prebuilt image instead, have your trusted build label it with `org.opencontainers.image.revision`, verify that label against `GOLDFISH_COMMIT`, and keep the tag immutable during transfer. The tag alone does not establish provenance.
+
+`publish` rejects older compatibility lines, including for staging and dry runs. To restore a retained image, first verify it can read the current data and schema, then use your deployment script directly and keep the shipped release in history.
 
 ### CI persistence and recovery
 
