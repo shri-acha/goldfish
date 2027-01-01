@@ -14,48 +14,10 @@ struct ReleaseHistory {
 }
 
 pub fn record(root: &Path, mut version: Release, date: Option<ReleaseDate>) -> Result<()> {
-    let updated = repository::edit_policy(root, |mut text| {
+    let updated = repository::edit_policy(root, |text| {
         let policy = Policy::parse(&text)?;
         version = policy.release_line(&version);
-        policy.validate_target(&version)?;
-        let published = policy.releases.contains(&version);
-        let existing_date = policy.release_dates.get(&version).copied();
-        if published {
-            if let Some(recorded) = existing_date {
-                ensure!(
-                    date.is_none_or(|date| date == recorded),
-                    "{version}: publication date is already recorded as {recorded}"
-                );
-            }
-            if date.is_none() || existing_date.is_some() {
-                return Ok(None);
-            }
-        }
-
-        if !published {
-            let history: ReleaseHistory = toml::from_str(&text)?;
-            append(&mut text, &history.releases, &version);
-        }
-        let date = date.unwrap_or_else(ReleaseDate::today);
-        if policy.release_dates.is_empty()
-            && !toml_edit::Document::parse(&text)?.contains_key("release_dates")
-        {
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(&format!("\n[release_dates]\n\"{version}\" = \"{date}\"\n"));
-        } else {
-            let newline = if text.contains("\r\n") && !text.replace("\r\n", "").contains('\n') {
-                "\r\n"
-            } else {
-                "\n"
-            };
-            let mut document = text.parse::<DocumentMut>()?;
-            write_date(&mut document, &version, date);
-            text = document.to_string().replace('\n', newline);
-        }
-        Policy::parse(&text).with_context(|| format!("record release {version}"))?;
-        Ok(Some(text))
+        record_edit(text, &policy, &version, date)
     })?;
     if updated {
         println!("Recorded release {version} in goldfish.toml");
@@ -63,6 +25,53 @@ pub fn record(root: &Path, mut version: Release, date: Option<ReleaseDate>) -> R
         println!("Release {version} is already recorded in goldfish.toml");
     }
     Ok(())
+}
+
+pub fn record_edit(
+    mut text: String,
+    policy: &Policy,
+    version: &Release,
+    date: Option<ReleaseDate>,
+) -> Result<Option<String>> {
+    policy.validate_target(version)?;
+    let published = policy.releases.contains(version);
+    let existing_date = policy.release_dates.get(version).copied();
+    if published {
+        if let Some(recorded) = existing_date {
+            ensure!(
+                date.is_none_or(|date| date == recorded),
+                "{version}: publication date is already recorded as {recorded}"
+            );
+        }
+        if date.is_none() || existing_date.is_some() {
+            return Ok(None);
+        }
+    }
+
+    if !published {
+        let history: ReleaseHistory = toml::from_str(&text)?;
+        append(&mut text, &history.releases, version);
+    }
+    let date = date.unwrap_or_else(ReleaseDate::today);
+    if policy.release_dates.is_empty()
+        && !toml_edit::Document::parse(&text)?.contains_key("release_dates")
+    {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("\n[release_dates]\n\"{version}\" = \"{date}\"\n"));
+    } else {
+        let newline = if text.contains("\r\n") && !text.replace("\r\n", "").contains('\n') {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let mut document = text.parse::<DocumentMut>()?;
+        write_date(&mut document, version, date);
+        text = document.to_string().replace('\n', newline);
+    }
+    Policy::parse(&text).with_context(|| format!("record release {version}"))?;
+    Ok(Some(text))
 }
 
 pub fn write_date(document: &mut DocumentMut, version: &Release, date: ReleaseDate) {

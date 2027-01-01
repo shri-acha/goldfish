@@ -6,6 +6,7 @@ mod forecast;
 #[cfg(feature = "github-issues")]
 mod github_issues;
 mod marker;
+mod publish;
 mod release;
 mod repository;
 mod retire;
@@ -83,6 +84,8 @@ enum Action {
         #[arg(long)]
         as_of: Option<ReleaseDate>,
     },
+    /// Build and publish a version using commands from goldfish.toml
+    Publish(publish::Publish),
     /// Append a published release to goldfish.toml
     Release {
         /// Published stable version (for example, 1.2 or v1.2.3+42)
@@ -197,6 +200,9 @@ fn run(cli: Cli) -> Result<()> {
     if let Action::Release { version, date } = cli.command {
         return release::record(&root, version, date);
     }
+    if let Action::Publish(args) = cli.command {
+        return args.run(&root);
+    }
     if let Action::RemovalPrs {
         target,
         as_of,
@@ -264,6 +270,7 @@ fn run(cli: Cli) -> Result<()> {
         | Action::Add(_)
         | Action::Mark(_)
         | Action::Retire(_)
+        | Action::Publish(_)
         | Action::Release { .. }
         | Action::RemovalPrs { .. }
         | Action::Forecast { .. } => unreachable!(),
@@ -298,14 +305,7 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(base) = base {
                 repository::compare_base(&root, base, &policy, target)?;
             }
-            repository::check(&policy, &repository::scan(&root)?, target)?;
-            if policy.data_changes(target).any(|change| {
-                change.retired.as_ref() == Some(target) || &change.introduced == target
-            }) {
-                verify::run(&root, &policy, target, &mut std::io::stdout())?;
-            }
-            enforce_due(&policy, target, date)?;
-            println!("Compatibility policy passed for {target}");
+            check(&root, &policy, target, date)?;
         }
         Action::Verify { .. } => {
             repository::check(&policy, &repository::scan(&root)?, target)?;
@@ -327,10 +327,24 @@ fn run(cli: Cli) -> Result<()> {
         | Action::Add(_)
         | Action::Mark(_)
         | Action::Retire(_)
+        | Action::Publish(_)
         | Action::Release { .. }
         | Action::RemovalPrs { .. }
         | Action::Forecast { .. } => unreachable!(),
     }
+    Ok(())
+}
+
+fn check(root: &Path, policy: &Policy, target: &Release, date: Option<ReleaseDate>) -> Result<()> {
+    repository::check(policy, &repository::scan(root)?, target)?;
+    if policy
+        .data_changes(target)
+        .any(|change| change.retired.as_ref() == Some(target) || &change.introduced == target)
+    {
+        verify::run(root, policy, target, &mut std::io::stdout())?;
+    }
+    enforce_due(policy, target, date)?;
+    println!("Compatibility policy passed for {target}");
     Ok(())
 }
 

@@ -98,6 +98,28 @@ Goldfish runs this route when verifying `1.3`. Every adjacent pair must be a sup
 
 The route assertion and snapshot run from the current repository root. Make the assertion read the stored state and check the format expected for `GOLDFISH_TARGET`. On each hop Goldfish runs the assertion and snapshots the data, repeats the same upgrade and assertion, and compares snapshots before advancing. On the final hop it also runs the usual change assertions on both passes.
 
+## Publishing builds
+
+`goldfish publish <version> [--to <destination>]` runs one named `[publish.<destination>]` from the checkout. If `--to` is omitted, `publish.default` must name a configured destination. Use `--list` to see destinations and their optional descriptions. `--dry-run` prints the plan without running Git preflight, compatibility checks, or hooks, or writing the policy. Actual publishing asks for confirmation on a terminal; `--yes` explicitly authorizes it in CI.
+
+Goldfish requires a Git checkout with a commit. By default it requires a clean working tree (including untracked, non-ignored files) and runs the same compatibility and required upgrade verification as `goldfish check`. Set `require_clean_tree = false` or `require_check = false` in `[publish]` if your workflow handles these separately. After preflight and checks it runs `build`, `deploy`, and `healthcheck` in order. Only `deploy` is required. Each stage is an array of shell commands. Every command starts in the repository root in a fresh `sh -ec` process with the inherited environment. Use a single command or a script for steps that must share shell state. Git tags, external tools, and deployment-specific behavior can be handled by project scripts.
+
+| Environment variable | Value |
+| --- | --- |
+| `GOLDFISH_VERSION` | The exact supplied stable version, including any `v` prefix and build metadata |
+| `GOLDFISH_TAG` | The Docker-compatible artifact tag passed via `--tag`, or the exact supplied version if omitted. Pass `--tag` when the image tag differs or the version contains `+` metadata. |
+| `GOLDFISH_TARGET` | The normalized compatibility release line, e.g. `1.4.0` under a minor policy |
+| `GOLDFISH_PREVIOUS_VERSION` | The latest recorded compatibility release before the target, or an empty string |
+| `GOLDFISH_DESTINATION` | The selected destination name |
+| `GOLDFISH_COMMIT` | The full commit ID of `HEAD` at preflight |
+| `GOLDFISH_ROOT` | The absolute repository root |
+
+Use the optional `finalize` stage for commands that commit a deployment after verification, such as a remote script that retires the previous instance. Goldfish runs these commands after `healthcheck` and before release recording. In a terminal it asks for confirmation at that point; declining leaves the deployment unfinalized. With `--yes`, Goldfish requires a configured `healthcheck` and only finalizes if it succeeds. Configure checks that exit nonzero when the deployment is unhealthy.
+
+`record_release` defaults to `false` and can be set in `[publish]` or overridden per destination. When enabled, Goldfish uses the existing release history format to record the compatibility release after deployment, health checks, and any finalization succeed. It uses the UTC date from preflight for both time-window checks and the new history entry. An already-recorded release line is left intact. The optional `post_publish` stage runs after recording, so a notification or tagging failure is reported without undoing a successful release. Commit and distribute the updated `goldfish.toml` through your usual workflow. Set `record_release = false` for destinations such as staging that should not advance support windows.
+
+A failed command stops the pipeline. A failed deployment or health check skips release recording, though earlier remote changes may already have taken effect. If recording fails after successful deployment, Goldfish reports that separately so you can review the policy and record the release without deploying again. Publish from a trusted checkout: the commands have the same access as the local process, including inherited CI credentials. Goldfish does not retry or roll back remote operations. If multiple CI jobs can deploy to the same destination, serialize them in CI.
+
 ## CI and GitHub review issues
 
 ### Automatic removal PRs

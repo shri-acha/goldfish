@@ -117,6 +117,9 @@ pub fn run(
     if previous.verification != policy.verification {
         lines.push("Verification configuration changed".into());
     }
+    if previous.publish != policy.publish {
+        lines.push("Publish configuration changed".into());
+    }
     if previous.github_issues.as_ref().map(|g| &g.repository)
         != policy.github_issues.as_ref().map(|g| &g.repository)
     {

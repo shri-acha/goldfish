@@ -260,6 +260,79 @@ pub struct GitHubIssues {
     pub repository: String,
 }
 
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct PublishPolicy {
+    pub default: Option<String>,
+    #[serde(default = "enabled")]
+    pub require_check: bool,
+    #[serde(default = "enabled")]
+    pub require_clean_tree: bool,
+    #[serde(default)]
+    pub record_release: bool,
+    #[serde(flatten)]
+    pub destinations: BTreeMap<String, PublishDestination>,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PublishDestination {
+    pub description: Option<String>,
+    pub record_release: Option<bool>,
+    #[serde(default)]
+    pub build: Vec<String>,
+    pub deploy: Vec<String>,
+    #[serde(default)]
+    pub healthcheck: Vec<String>,
+    #[serde(default)]
+    pub finalize: Vec<String>,
+    #[serde(default)]
+    pub post_publish: Vec<String>,
+}
+
+impl PublishDestination {
+    pub fn stages(&self) -> [(&'static str, &[String]); 5] {
+        [
+            ("build", &self.build),
+            ("deploy", &self.deploy),
+            ("healthcheck", &self.healthcheck),
+            ("finalize", &self.finalize),
+            ("post_publish", &self.post_publish),
+        ]
+    }
+}
+
+impl PublishPolicy {
+    fn validate(&self) -> Result<()> {
+        if let Some(default) = &self.default {
+            ensure!(
+                self.destinations.contains_key(default),
+                "publish.default refers to an unknown destination: {default}"
+            );
+        }
+        for (name, destination) in &self.destinations {
+            ensure!(valid_id(name), "invalid publish destination: {name:?}");
+            ensure!(
+                !destination.deploy.is_empty(),
+                "[publish.{name}] requires at least one deploy command"
+            );
+            for (stage, commands) in destination.stages() {
+                for (index, command) in commands.iter().enumerate() {
+                    ensure!(
+                        !command.trim().is_empty() && !command.contains('\0'),
+                        "[publish.{name}] {stage} command {} must be nonempty and contain no NUL bytes",
+                        index + 1
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -272,6 +345,7 @@ pub struct Policy {
     pub changes: Vec<Change>,
     pub verification: Option<Verification>,
     pub github_issues: Option<GitHubIssues>,
+    pub publish: Option<PublishPolicy>,
 }
 
 fn release_dates<'de, D: Deserializer<'de>>(
@@ -321,6 +395,9 @@ impl Policy {
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(publish) = &self.publish {
+            publish.validate()?;
+        }
         ensure!(
             self.upgrade.window.is_some() != self.upgrade.window_days.is_some(),
             "[upgrade] must set exactly one of window or window_days"

@@ -196,6 +196,51 @@ A source is still supported on day 90 and expires on day 91. For time-based poli
 
 See [Architecture and setup](ARCHITECTURE.md) for release windows, upgrade tests, retirement rules, and GitHub issue setup.
 
+## Publish a build
+
+Define a destination in `goldfish.toml` to run a project's own build and deploy commands. For example, with `production` configured as an SSH host alias:
+
+```toml
+[publish]
+default = "production"
+
+[publish.production]
+description = "Private VPS"
+build = ["cargo build --release"]
+deploy = ['rsync -a target/release/myapp production:/opt/myapp/myapp', 'ssh production sudo systemctl restart myapp']
+healthcheck = ['ssh production systemctl is-active --quiet myapp']
+record_release = true
+```
+
+```sh
+goldfish publish --list
+goldfish publish 1.4.3+42 --to production --dry-run
+goldfish publish 1.4.3+42 --to production
+```
+
+Use `--yes` in CI. The runner needs access to the destination and the tools named in your commands; use existing SSH configuration, agents, or CI secrets for credentials. See [Publishing builds](ARCHITECTURE.md#publishing-builds) for stage order, version variables, and failure behavior.
+
+### Ship an existing Docker image over SSH
+
+Omit `build` when the image already exists locally. This example assumes `production` is an SSH alias, `/opt/myapp` exists on the VPS, and `./deploy` is your own deployment script:
+
+```toml
+[publish.vps]
+deploy = ['''
+  bash -o pipefail -c 'docker save "myapp:$GOLDFISH_TAG" | gzip | ssh production "cd /opt/myapp && docker load"'
+  ssh production "cd /opt/myapp && ./deploy up '$GOLDFISH_TAG'"
+''']
+healthcheck = ['ssh production "cd /opt/myapp && ./deploy status && curl -fsS http://localhost:8080/health"']
+finalize = ['ssh production "cd /opt/myapp && ./deploy finish"']
+record_release = true
+```
+
+```sh
+goldfish publish 1.4.3 --to vps --tag 2026.12.31-1
+```
+
+The compressed image streams directly to `docker load`, which preserves its local name and tag. There is no registry or archive to clean up. Review the status and health check before confirming finalization. Declining leaves the deployment unfinalized and the release history untouched.
+
 ## Develop Goldfish
 
 Run `nix develop` for the pinned Rust toolchain, Git, GitHub CLI, and Python environment for Piranha. Use `nix flake check` to run the same default-feature, all-feature, and Piranha tests as CI. `nix build` builds the CLI with its runtime dependencies; on Linux, `nix build .#release` builds the standalone binary used in release archives.
