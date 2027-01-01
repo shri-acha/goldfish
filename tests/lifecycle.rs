@@ -134,6 +134,218 @@ releases = ["1.1", "1.2"]
 "1.2" = "2024-02-29"
 "#;
 
+const PUBLISH: &str = r#"
+[publish]
+default = "production"
+record_release = true
+
+[publish.production]
+description = "Private VPS"
+build = ['printf "%s\n" "$GOLDFISH_VERSION $GOLDFISH_TARGET $GOLDFISH_PREVIOUS_VERSION" > steps']
+deploy = ['test "$PWD" = "$GOLDFISH_ROOT" && test "$GOLDFISH_DESTINATION" = production && test "$GOLDFISH_COMMIT" = "$(git rev-parse HEAD)" && echo deploy >> steps']
+healthcheck = ['echo healthcheck >> steps']
+post_publish = ['grep -qF "\"1.4.0\"" goldfish.toml && echo post_publish >> steps']
+
+[publish.staging]
+deploy = ['echo staging > steps']
+record_release = false
+"#;
+
+#[test]
+fn publish_previews_and_runs_one_destination_then_records_the_release_line() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    write_policy(root, r#"["1.3"]"#, PUBLISH, "");
+    fs::write(root.join(".gitignore"), "/steps\n").unwrap();
+    commit(root);
+    let path = root.join("goldfish.toml");
+    let before = fs::read_to_string(&path).unwrap();
+    let list = expect_success(goldfish(root, &["publish", "--list"]));
+    assert!(list.contains("production (default): Private VPS"));
+    let preview = expect_success(goldfish(root, &["publish", "1.4.3+42", "--dry-run"]));
+    assert!(preview.contains("Would publish 1.4.3+42 to production"));
+    assert!(preview.contains("Record: 1.4.0"));
+    expect_failure(
+        goldfish(root, &["publish", "1.4.3+42"]),
+        "non-interactive publishing requires --yes",
+    );
+    assert!(!root.join("steps").exists());
+
+    expect_success(goldfish(
+        root,
+        &["publish", "1.4.3+42", "--to", "staging", "--yes"],
+    ));
+    assert_eq!(fs::read_to_string(root.join("steps")).unwrap(), "staging\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+    expect_success(goldfish(root, &["publish", "1.4.3+42", "--yes"]));
+    assert_eq!(
+        fs::read_to_string(root.join("steps")).unwrap(),
+        "1.4.3+42 1.4.0 1.3.0\ndeploy\nhealthcheck\npost_publish\n"
+    );
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#"releases = ["1.3", "1.4.0"]"#)
+    );
+}
+
+#[test]
+fn publish_rechecks_the_working_tree_and_head_before_deploying() {
+    for (build, message) in [
+        (
+            "echo changed > source",
+            "working tree changed before deployment",
+        ),
+        (
+            "git -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit --allow-empty -qm moved",
+            "HEAD changed before deployment",
+        ),
+    ] {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-q"]);
+        fs::write(root.join("source"), "original").unwrap();
+        let config = format!(
+            r#"
+[publish.prod]
+build = ['{build}']
+deploy = ['touch deployed']
+record_release = true
+"#
+        );
+        write_policy(root, "[]", &config, "");
+        commit(root);
+        let path = root.join("goldfish.toml");
+        let before = fs::read_to_string(&path).unwrap();
+        expect_failure(
+            goldfish(root, &["publish", "1.2", "--to", "prod", "--yes"]),
+            message,
+        );
+        assert!(!root.join("deployed").exists());
+        assert_eq!(fs::read_to_string(path).unwrap(), before);
+    }
+}
+
+#[test]
+fn publish_stops_on_preflight_and_health_failures_and_reports_post_publish_failure() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let path = root.join("goldfish.toml");
+    write_policy(root, r#"["1.1"]"#, PUBLISH, EXTERNAL_CHANGE);
+    commit(root);
+    let args = &["publish", "1.2", "--yes"];
+    expect_failure(goldfish(root, args), "missing marker");
+    fs::write(root.join("fallback.py"), "# goldfish:compat old-client\n").unwrap();
+    expect_failure(goldfish(root, args), "clean Git working tree");
+    assert!(!root.join("steps").exists());
+
+    let bad_health = PUBLISH.replace("echo healthcheck >> steps", "exit 42");
+    fs::write(root.join(".gitignore"), "/steps\n").unwrap();
+    write_policy(root, r#"["1.1"]"#, &bad_health, EXTERNAL_CHANGE);
+    commit(root);
+    let before = fs::read_to_string(&path).unwrap();
+    expect_failure(
+        goldfish(root, args),
+        "1.2 was deployed to production, but the health check failed",
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(root.join("steps")).unwrap(),
+        "1.2 1.2.0 1.1.0\ndeploy\n"
+    );
+
+    write_policy(root, r#"["1.1"]"#, PUBLISH, EXTERNAL_CHANGE);
+    commit(root);
+    expect_failure(
+        goldfish(root, args),
+        "was deployed to production, but post-publish failed",
+    );
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#"releases = ["1.1", "1.2.0"]"#)
+    );
+}
+
+#[test]
+fn publish_prebuilt_artifact_checks_health_and_finalizes_before_recording() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let config = r#"
+[publish.vps]
+deploy = ['printf "%s\n" "$GOLDFISH_TAG" > deployed']
+healthcheck = ['test -f healthy']
+finalize = ['grep -qF "releases = []" goldfish.toml && test ! -f blocked && touch finalized']
+record_release = true
+"#;
+    write_policy(root, "[]", config, "");
+    fs::write(
+        root.join(".gitignore"),
+        "/deployed\n/healthy\n/blocked\n/finalized\n",
+    )
+    .unwrap();
+    commit(root);
+    let args = &[
+        "publish",
+        "1.4.3",
+        "--to",
+        "vps",
+        "--tag",
+        "2026.12.31-1",
+        "--yes",
+    ];
+    let path = root.join("goldfish.toml");
+    let before = fs::read_to_string(&path).unwrap();
+    expect_failure(goldfish(root, args), "healthcheck command 1 failed");
+    assert_eq!(
+        fs::read_to_string(root.join("deployed")).unwrap(),
+        "2026.12.31-1\n"
+    );
+    assert!(!root.join("finalized").exists());
+    fs::write(root.join("healthy"), "").unwrap();
+    fs::write(root.join("blocked"), "").unwrap();
+    expect_failure(goldfish(root, args), "finalization failed");
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    fs::remove_file(root.join("blocked")).unwrap();
+    expect_success(goldfish(root, args));
+    assert!(root.join("finalized").exists());
+    assert!(
+        fs::read_to_string(path)
+            .unwrap()
+            .contains(r#"releases = ["1.4.0"]"#)
+    );
+}
+
+#[test]
+fn publish_preserves_policy_changes_made_during_deployment() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let config = r##"
+[publish.vps]
+deploy = ['echo "# deployment note" >> goldfish.toml']
+record_release = true
+post_publish = ['touch post-publish-ran']
+"##;
+    write_policy(root, "[]", config, "");
+    commit(root);
+    let path = root.join("goldfish.toml");
+    let before = fs::read_to_string(&path).unwrap();
+    expect_failure(
+        goldfish(root, &["publish", "1.2", "--to", "vps", "--yes"]),
+        "was deployed to vps, but recording release 1.2.0 failed",
+    );
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("{before}# deployment note\n")
+    );
+    assert!(!root.join("post-publish-ran").exists());
+}
+
 #[test]
 fn time_window_expires_without_a_release_but_published_checks_use_the_release_date() {
     let repo = tempfile::tempdir().unwrap();
